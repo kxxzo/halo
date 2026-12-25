@@ -1,0 +1,435 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use calloop::channel::Sender;
+use zbus::blocking::Connection;
+use zbus::zvariant::{OwnedValue, Value};
+
+use crate::images::{DecodedImage, ImageStore};
+use crate::AppEvent;
+
+const MAX_TRAY_ITEMS: usize = 64;
+const MAX_LABEL_CHARS: usize = 512;
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => text[..end].to_string(),
+        None => text.to_string(),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TrayItem {
+    pub service: String,
+    pub path: String,
+    pub id: String,
+    pub title: String,
+    pub icon_name: String,
+    pub pixmap: Option<Arc<DecodedImage>>,
+    pub menu_path: String,
+    pub is_menu: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TrayMenuEntry {
+    pub id: i32,
+    pub label: String,
+    pub enabled: bool,
+    pub separator: bool,
+    pub checked: bool,
+    pub partial: bool,
+    pub icon: String,
+}
+
+pub enum TrayEvent {
+    Upsert(TrayItem),
+    Remove(String),
+    Menu { service: String, path: String, id: i32, entries: Vec<TrayMenuEntry> },
+}
+
+struct WatcherShared {
+    items: Mutex<Vec<String>>,
+    host: Mutex<bool>,
+    conn: OnceLock<Connection>,
+}
+
+impl WatcherShared {
+    fn emit_registered(&self, service: &str) {
+        if let Some(conn) = self.conn.get() {
+            let _ = conn.emit_signal(
+                None::<&str>,
+                "/StatusNotifierWatcher",
+                "org.kde.StatusNotifierWatcher",
+                "StatusNotifierItemRegistered",
+                &(service,),
+            );
+        }
+    }
+
+    fn emit_unregistered(&self, service: &str) {
+        if let Some(conn) = self.conn.get() {
+            let _ = conn.emit_signal(
+                None::<&str>,
+                "/StatusNotifierWatcher",
+                "org.kde.StatusNotifierWatcher",
+                "StatusNotifierItemUnregistered",
+                &(service,),
+            );
+        }
+    }
+
+    fn register(&self, service: String) {
+        if service.is_empty() || service.len() > 255 {
+            return;
+        }
+        {
+            let mut items = self.items.lock().unwrap();
+            if items.iter().any(|s| s == &service) {
+                return;
+            }
+            if items.len() >= MAX_TRAY_ITEMS {
+                return;
+            }
+            items.push(service.clone());
+        }
+        self.emit_registered(&service);
+        self.emit_host_changed();
+    }
+
+    fn unregister(&self, service: &str) {
+        {
+            let mut items = self.items.lock().unwrap();
+            items.retain(|s| s != service);
+        }
+        self.emit_unregistered(service);
+    }
+
+    fn emit_host_changed(&self) {
+        if let Some(conn) = self.conn.get() {
+            let _ = conn.emit_signal(
+                None::<&str>,
+                "/StatusNotifierWatcher",
+                "org.kde.StatusNotifierWatcher",
+                "StatusNotifierHostRegistered",
+                &(),
+            );
+        }
+    }
+}
+
+struct Watcher {
+    shared: Arc<WatcherShared>,
+}
+
+#[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+impl Watcher {
+    fn register_status_notifier_item(
+        &self,
+        service: String,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) {
+        let resolved = if service.starts_with('/') {
+            header
+                .sender()
+                .map(|s| s.to_string())
+                .unwrap_or(service)
+        } else {
+            service
+        };
+        self.shared.register(resolved);
+    }
+
+    fn register_status_notifier_host(
+        &self,
+        _service: String,
+        #[zbus(header)] _header: zbus::message::Header<'_>,
+    ) {
+        *self.shared.host.lock().unwrap() = true;
+        self.shared.emit_host_changed();
+    }
+
+    #[zbus(property)]
+    fn registered_status_notifier_items(&self) -> Vec<String> {
+        self.shared.items.lock().unwrap().clone()
+    }
+
+    #[zbus(property)]
+    fn is_status_notifier_host_registered(&self) -> bool {
+        *self.shared.host.lock().unwrap()
+    }
+
+    #[zbus(property)]
+    fn protocol_version(&self) -> i32 {
+        0
+    }
+}
+
+pub fn start(tx: Sender<AppEvent>) {
+    let shared = Arc::new(WatcherShared {
+        items: Mutex::new(Vec::new()),
+        host: Mutex::new(true),
+        conn: OnceLock::new(),
+    });
+    let watcher = Watcher {
+        shared: shared.clone(),
+    };
+    let shared_thread = shared.clone();
+    let tx_thread = tx.clone();
+    std::thread::Builder::new()
+        .name("tray-watcher".into())
+        .spawn(move || {
+            let pid = std::process::id();
+            let host_name = format!("org.kde.StatusNotifierHost-{pid}");
+            let result = zbus::blocking::connection::Builder::session()
+                .and_then(|b| b.name("org.kde.StatusNotifierWatcher"))
+                .and_then(|b| b.serve_at("/StatusNotifierWatcher", watcher))
+                .and_then(|b| b.build());
+            match result {
+                Ok(conn) => {
+                    let _ = shared_thread.conn.set(conn.clone());
+                    let _ = conn.request_name(host_name.as_str());
+                    // Refresh existing items and detect vanished owners.
+                    let mut tick = 0u32;
+                    loop {
+                        std::thread::sleep(Duration::from_millis(1000));
+                        tick = tick.wrapping_add(1);
+                        let services = shared_thread.items.lock().unwrap().clone();
+                        if tick % 4 == 0 {
+                            for service in &services {
+                                if !bus_alive(&conn, service) {
+                                    shared_thread.unregister(service);
+                                    let _ = tx_thread.send(AppEvent::Tray(TrayEvent::Remove(
+                                        service.clone(),
+                                    )));
+                                    continue;
+                                }
+                                fetch_item(&conn, service, &tx_thread);
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    crate::notifications::log(&format!("tray watcher unavailable: {err}"));
+                }
+            }
+        })
+        .ok();
+}
+
+fn bus_alive(conn: &Connection, service: &str) -> bool {
+    if service.starts_with('/') {
+        return true;
+    }
+    conn.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "NameHasOwner",
+        &(service,),
+    )
+    .ok()
+    .and_then(|reply| reply.body().deserialize::<bool>().ok())
+    .unwrap_or(false)
+}
+
+fn item_target(service: &str) -> (String, String) {
+    if service.starts_with('/') {
+        (String::new(), service.to_string())
+    } else {
+        (service.to_string(), "/StatusNotifierItem".to_string())
+    }
+}
+
+fn fetch_item(conn: &Connection, service: &str, tx: &Sender<AppEvent>) {
+    let (bus, path) = item_target(service);
+    if bus.is_empty() {
+        return;
+    }
+    let Ok(reply) = conn.call_method(
+        Some(bus.as_str()),
+        path.as_str(),
+        Some("org.freedesktop.DBus.Properties"),
+        "GetAll",
+        &("org.kde.StatusNotifierItem",),
+    ) else {
+        return;
+    };
+    let Ok(props) = reply.body().deserialize::<HashMap<String, OwnedValue>>() else {
+        return;
+    };
+    let get_string = |key: &str| {
+        props
+            .get(key)
+            .and_then(|v| v.downcast_ref::<String>().ok())
+            .unwrap_or_default()
+    };
+    let id = truncate_chars(&get_string("Id"), 256);
+    let title = {
+        let title = get_string("Title");
+        if title.is_empty() {
+            get_string("ToolTip")
+        } else {
+            title
+        }
+    };
+    let title = truncate_chars(&title, MAX_LABEL_CHARS);
+    let icon_name = truncate_chars(&get_string("IconName"), 256);
+    let pixmap = props
+        .get("IconPixmap")
+        .and_then(|v| zbus::zvariant::Value::try_from(v).ok())
+        .and_then(|v| v.downcast::<Vec<(i32, i32, Vec<u8>)>>().ok())
+        .and_then(|list| {
+            list.iter()
+                .max_by_key(|(w, h, _)| (*w as i64) * (*h as i64))
+                .and_then(|(w, h, data)| ImageStore::from_argb32(*w, *h, data))
+                .map(Arc::new)
+        });
+    let menu_path = props
+        .get("Menu")
+        .and_then(|v| v.downcast_ref::<zbus::zvariant::ObjectPath<'_>>().ok())
+        .map(|p| truncate_chars(&p.to_string(), 2048))
+        .unwrap_or_default();
+    let is_menu = props
+        .get("ItemIsMenu")
+        .and_then(|v| v.downcast_ref::<bool>().ok())
+        .unwrap_or(false);
+    let item = TrayItem {
+        service: bus,
+        path,
+        id,
+        title,
+        icon_name,
+        pixmap,
+        menu_path,
+        is_menu,
+    };
+    let _ = tx.send(AppEvent::Tray(TrayEvent::Upsert(item)));
+}
+
+pub fn activate(item: &TrayItem, x: i32, y: i32) {
+    if let Ok(conn) = Connection::session() {
+        let _ = conn.call_method(
+            Some(item.service.as_str()),
+            item.path.as_str(),
+            Some("org.kde.StatusNotifierItem"),
+            "Activate",
+            &(x, y),
+        );
+    }
+}
+
+pub fn fetch_menu(item: TrayItem, tx: Sender<AppEvent>) {
+    std::thread::spawn(move || {
+        let Ok(conn) = Connection::session() else {
+            return;
+        };
+        if item.menu_path.is_empty() {
+            return;
+        }
+        let _ = conn.call_method(
+            Some(item.service.as_str()),
+            item.menu_path.as_str(),
+            Some("com.canonical.dbusmenu"),
+            "AboutToShow",
+            &(0i32,),
+        );
+        let reply = conn.call_method(
+            Some(item.service.as_str()),
+            item.menu_path.as_str(),
+            Some("com.canonical.dbusmenu"),
+            "GetLayout",
+            &(0i32, -1i32, Vec::<String>::new()),
+        );
+        let Ok(reply) = reply else {
+            return;
+        };
+        let parsed: Result<(u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)), _> =
+            reply.body().deserialize();
+        let Ok((_revision, layout)) = parsed else {
+            return;
+        };
+        let mut entries = Vec::new();
+        flatten_layout(&layout, &mut entries, 0);
+        entries.truncate(120);
+        let _ = tx.send(AppEvent::Tray(TrayEvent::Menu {
+            service: item.service,
+            path: item.menu_path,
+            id: 0,
+            entries,
+        }));
+    });
+}
+
+fn prop_str(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+    map.get(key).and_then(|v| {
+        v.downcast_ref::<String>()
+            .ok()
+            .or_else(|| v.downcast_ref::<&str>().ok().map(|s| s.to_string()))
+    })
+}
+
+fn prop_bool(map: &HashMap<String, OwnedValue>, key: &str, default: bool) -> bool {
+    map.get(key)
+        .and_then(|v| v.downcast_ref::<bool>().ok())
+        .unwrap_or(default)
+}
+
+fn prop_i32(map: &HashMap<String, OwnedValue>, key: &str, default: i32) -> i32 {
+    map.get(key)
+        .and_then(|v| v.downcast_ref::<i32>().ok())
+        .unwrap_or(default)
+}
+
+fn flatten_layout(
+    node: &(i32, HashMap<String, OwnedValue>, Vec<OwnedValue>),
+    out: &mut Vec<TrayMenuEntry>,
+    depth: usize,
+) {
+    if depth > 6 || out.len() > 200 {
+        return;
+    }
+    let (id, props, children) = node;
+    if !prop_bool(props, "visible", true) {
+        return;
+    }
+    let kind = prop_str(props, "type").unwrap_or_default();
+    let separator = kind == "separator";
+    let label = truncate_chars(&prop_str(props, "label").unwrap_or_default(), MAX_LABEL_CHARS);
+    let icon = truncate_chars(&prop_str(props, "icon-name").unwrap_or_default(), 256);
+    let toggle_type = prop_str(props, "toggle-type").unwrap_or_default();
+    let toggle_state = prop_i32(props, "toggle-state", 0);
+    if *id != 0 || separator || !label.is_empty() {
+        out.push(TrayMenuEntry {
+            id: *id,
+            label,
+            enabled: prop_bool(props, "enabled", true),
+            separator,
+            checked: !toggle_type.is_empty() && toggle_state == 1,
+            partial: toggle_state == 2,
+            icon,
+        });
+    }
+    for child in children {
+        if let Ok(child) = child.downcast_ref::<(i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)>() {
+            flatten_layout(&child, out, depth + 1);
+        }
+    }
+}
+
+pub fn menu_event(service: &str, menu_path: &str, id: i32) {
+    if let Ok(conn) = Connection::session() {
+        let value = Value::from(0i32);
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0);
+        let _ = conn.call_method(
+            Some(service),
+            menu_path,
+            Some("com.canonical.dbusmenu"),
+            "Event",
+            &(id, "clicked", value, timestamp),
+        );
+    }
+}

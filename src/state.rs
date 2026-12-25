@@ -1,0 +1,3332 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use calloop::channel::Sender;
+use smithay_client_toolkit::seat::keyboard::{Keysym, Modifiers};
+
+use crate::config::Config;
+use crate::hyprland::{self, HyprEvent};
+use tiny_skia::Pixmap;
+
+use crate::images::{DecodedImage, ImageStore};
+use crate::launcher::{EntryKind, Launcher, Mode};
+use crate::media::{self, MpdState, MprisState};
+use crate::notifications::{ImageRef, Notification, NotifShared};
+use crate::text::FontSet;
+use crate::theme::{self, Theme};
+use crate::tray::{self, TrayEvent, TrayItem, TrayMenuEntry};
+use crate::volume::{self, VolumeState};
+use crate::AppEvent;
+
+pub const INSET: f32 = 14.0;
+pub const GAP: f32 = 8.0;
+/// Material 3 extra-large island corner radius.
+pub const RADIUS: f32 = 28.0;
+/// Card, row and menu corner radius (M3 medium shape).
+pub const CARD_RADIUS: f32 = 12.0;
+pub const CLOSE_ZONE: f32 = 34.0;
+pub const VOLUME_HEIGHT: f32 = 36.0;
+pub const BOTTOM_INSET: f32 = 14.0;
+pub const MEDIA_WIDTH: f32 = 340.0;
+pub const TRAY_MENU_WIDTH: f32 = 340.0;
+pub const ITEM_HEIGHT: f32 = 52.0;
+pub const ITEM_SPACING: f32 = 4.0;
+pub const PINNED_LIST_HEIGHT: f32 = 260.0;
+pub const EMPTY_HINT_HEIGHT: f32 = 48.0;
+/// Compact bar thumbnail / tray circle, matching the original shell geometry.
+pub const TRAY_CARD: f32 = 28.0;
+pub const TRAY_ICON: f32 = 20.0;
+pub const TRAY_OVERLAP: f32 = 6.0;
+pub const TRAY_INSET: f32 = 8.0;
+pub const WORKSPACE_INSET: f32 = 18.0;
+pub const MEDIA_ART: f32 = 200.0;
+/// Artwork corner radius when the hero has morphed into the media panel.
+pub const ART_RADIUS: f32 = 12.0;
+/// Height of the filled M3 launcher search bar.
+pub const SEARCH_FIELD_HEIGHT: f32 = 44.0;
+/// Launcher header block: the search bar sits directly under the bar so the
+/// input is not pushed low in the panel.
+const SEARCH_HEADER_HEIGHT: f32 = SEARCH_FIELD_HEIGHT;
+/// Gap between the search header and the result list.
+const SEARCH_LIST_GAP: f32 = 6.0;
+
+// Material 3 typography/component metrics shared by layout and painting.
+// Small copy is kept at 13 px or larger and the expanded clock/date pair is
+// sized to read clearly at arm's length.
+pub const CLOCK_PX: f32 = 17.0;
+pub const DATE_PX: f32 = 16.0;
+/// Workspaces are abstract morphing shapes: 8px dots that stretch into a
+/// 20px pill for the focused workspace.
+pub const WS_WIDTH_IDLE: f32 = 8.0;
+pub const WS_WIDTH_ACTIVE: f32 = 20.0;
+pub const WS_HEIGHT: f32 = 8.0;
+pub const WS_GAP: f32 = 8.0;
+pub const SEARCH_TEXT_PX: f32 = 17.0;
+pub const SLIDER_TRACK_H: f32 = 6.0;
+pub const MEDIA_TITLE_PX: f32 = 17.0;
+pub const MEDIA_ARTIST_PX: f32 = 14.0;
+pub const MEDIA_TIME_PX: f32 = 13.0;
+pub const OSD_PX: f32 = 38.0;
+pub const NOTIF_TITLE_PX: f32 = 16.0;
+pub const NOTIF_BODY_PX: f32 = 13.0;
+pub const TRAY_ITEM_HEIGHT: f32 = 32.0;
+pub const CARD_PAD: f32 = 12.0;
+pub const NOTIF_ICON: f32 = 18.0;
+pub const MEDIA_SLIDER_H: f32 = 18.0;
+pub const MEDIA_CONTROLS_H: f32 = 36.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+    None,
+    Notifications,
+    Launcher,
+    Media,
+    Tray,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Bar,
+    Workspace(i32),
+    TrayIcon(usize),
+    Thumb,
+    NotificationClose(u32),
+    NotificationBody(u32),
+    NotificationAttachment(u32),
+    VolumeMute,
+    VolumeTrack,
+    MediaPrevious,
+    MediaPlay,
+    MediaNext,
+    MediaSeek,
+    MediaClose,
+    LauncherRow(usize),
+    LauncherInput,
+    TrayMenuRow(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drag {
+    None,
+    Volume,
+    Seek,
+    TextSelect,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Tween {
+    pub from: f32,
+    pub to: f32,
+    pub current: f32,
+    pub start: Instant,
+    pub duration: f32,
+    pub linear: bool,
+}
+
+/// Material 3 standard easing: cubic-bezier(0.2, 0.0, 0.0, 1.0).
+fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    let curve_x = |t: f32| {
+        let u = 1.0 - t;
+        3.0 * u * u * t * x1 + 3.0 * u * t * t * x2 + t * t * t
+    };
+    let curve_y = |t: f32| {
+        let u = 1.0 - t;
+        3.0 * u * u * t * y1 + 3.0 * u * t * t * y2 + t * t * t
+    };
+    let slope_x = |t: f32| {
+        let u = 1.0 - t;
+        3.0 * u * u * x1 + 6.0 * u * t * (x2 - x1) + 3.0 * t * t * (1.0 - x2)
+    };
+    let mut t = x;
+    for _ in 0..6 {
+        let dx = curve_x(t) - x;
+        if dx.abs() < 1e-5 {
+            break;
+        }
+        let d = slope_x(t);
+        if d.abs() < 1e-5 {
+            break;
+        }
+        t = (t - dx / d).clamp(0.0, 1.0);
+    }
+    curve_y(t).clamp(0.0, 1.0)
+}
+
+fn m3_standard(t: f32) -> f32 {
+    cubic_bezier(0.2, 0.0, 0.0, 1.0, t)
+}
+
+impl Tween {
+    pub fn new(value: f32) -> Self {
+        Self {
+            from: value,
+            to: value,
+            current: value,
+            start: Instant::now(),
+            duration: 0.0,
+            linear: false,
+        }
+    }
+
+    pub fn set(&mut self, target: f32, duration: f32, now: Instant) {
+        if !target.is_finite() {
+            return;
+        }
+        if (target - self.to).abs() < 0.001 {
+            return;
+        }
+        self.from = self.value(now);
+        self.to = target;
+        self.start = now;
+        self.duration = duration.max(0.0);
+        self.linear = false;
+    }
+
+    /// Slider ticks glide linearly (matching QML's NumberAnimation on
+    /// `shownProgress`), instead of the cubic-out used by surface morphs.
+    pub fn set_linear(&mut self, target: f32, duration: f32, now: Instant) {
+        if !target.is_finite() {
+            return;
+        }
+        if (target - self.to).abs() < 0.00005 {
+            return;
+        }
+        self.from = self.value(now);
+        self.to = target;
+        self.start = now;
+        self.duration = duration.max(0.0);
+        self.linear = true;
+    }
+
+    pub fn jump(&mut self, target: f32) {
+        if !target.is_finite() {
+            return;
+        }
+        self.from = target;
+        self.to = target;
+        self.current = target;
+        self.duration = 0.0;
+        self.linear = false;
+    }
+
+    pub fn value(&self, now: Instant) -> f32 {
+        if self.duration <= 0.0 || now <= self.start {
+            return if now <= self.start { self.from } else { self.to };
+        }
+        let t = ((now - self.start).as_secs_f32() / self.duration).clamp(0.0, 1.0);
+        let e = if self.linear { t } else { m3_standard(t) };
+        self.from + (self.to - self.from) * e
+    }
+
+    pub fn active(&self, now: Instant) -> bool {
+        self.duration > 0.0 && now < self.start + Duration::from_secs_f32(self.duration)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Anims {
+    pub width: Tween,
+    pub height: Tween,
+    pub date: Tween,
+    /// Gap between the date slot and the time. QML animates `Row.spacing`
+    /// together with the slot width, so the two labels never touch while the
+    /// date collapses on the way out of a wide state.
+    pub date_gap: Tween,
+    pub workspaces: Tween,
+    /// Per-item width (active indicator pill width when focused, compact width
+    /// otherwise). Animating these individually lets the indicator glide
+    /// across the row as the neighbouring items shift with it.
+    pub ws_widths: [Tween; 5],
+    pub ws_active: [Tween; 5],
+    pub notif_reveal: Tween,
+    pub volume_reveal: Tween,
+    /// Shared-element morph between the launcher search input (0) and the
+    /// hover volume slider (1).
+    pub control_morph: Tween,
+    pub media_reveal: Tween,
+    pub hero: Tween,
+    pub hero_opacity: Tween,
+    pub osd: Tween,
+    pub volume: Tween,
+    pub media_progress: Tween,
+    /// Paused artwork desaturation/darkening, animated on play-state changes.
+    pub media_dim: Tween,
+}
+
+impl Anims {
+    fn new() -> Self {
+        Self {
+            width: Tween::new(0.0),
+            height: Tween::new(0.0),
+            date: Tween::new(0.0),
+            date_gap: Tween::new(0.0),
+            workspaces: Tween::new(0.0),
+            ws_widths: [Tween::new(WS_WIDTH_IDLE); 5],
+            ws_active: [Tween::new(0.0); 5],
+            notif_reveal: Tween::new(0.0),
+            volume_reveal: Tween::new(0.0),
+            control_morph: Tween::new(1.0),
+            media_reveal: Tween::new(0.0),
+            hero: Tween::new(0.0),
+            hero_opacity: Tween::new(0.0),
+            osd: Tween::new(0.0),
+            volume: Tween::new(0.0),
+            media_progress: Tween::new(0.0),
+            media_dim: Tween::new(0.0),
+        }
+    }
+
+    fn active(&self, now: Instant) -> bool {
+        self.width.active(now)
+            || self.height.active(now)
+            || self.date.active(now)
+            || self.date_gap.active(now)
+            || self.workspaces.active(now)
+            || self.ws_widths.iter().any(|t| t.active(now))
+            || self.ws_active.iter().any(|t| t.active(now))
+            || self.notif_reveal.active(now)
+            || self.volume_reveal.active(now)
+            || self.control_morph.active(now)
+            || self.media_reveal.active(now)
+            || self.hero.active(now)
+            || self.hero_opacity.active(now)
+            || self.osd.active(now)
+            || self.volume.active(now)
+            || self.media_progress.active(now)
+            || self.media_dim.active(now)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MediaView {
+    pub active: bool,
+    pub playing: bool,
+    pub title: String,
+    pub artist: String,
+    pub length: f64,
+    pub position: f64,
+    pub art_url: String,
+    pub can_seek: bool,
+    pub can_next: bool,
+    pub can_previous: bool,
+    pub can_toggle: bool,
+    pub mpd: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CardLayout {
+    pub rect: Rect,
+    pub id: u32,
+    pub summary: String,
+    pub icon: Option<ImageRef>,
+    pub attachment: Option<ImageRef>,
+    pub attachment_rect: Option<Rect>,
+    pub close_hover: bool,
+    /// Body lines wrapped for this card's width, cached so each animation
+    /// frame does not re-run word wrapping in layout and again in paint.
+    pub body_lines: Arc<Vec<String>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VolumeLayout {
+    pub rect: Rect,
+    pub radius: f32,
+    pub track: Rect,
+    pub mute: Rect,
+    pub glyph: String,
+    pub percent: String,
+    pub muted: bool,
+    pub display: f32,
+    pub track_hover: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ControlLayout {
+    pub rect: Rect,
+    pub glyph: String,
+    pub size: f32,
+    pub enabled: bool,
+    pub hovered: bool,
+    /// Filled M3 primary button (the play/pause transport control).
+    pub filled: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MediaLayout {
+    pub title: String,
+    pub artist: String,
+    pub title_rect: Rect,
+    pub artist_rect: Rect,
+    pub elapsed: String,
+    pub total: String,
+    pub elapsed_rect: Rect,
+    pub total_rect: Rect,
+    pub track: Rect,
+    pub progress: f32,
+    pub can_seek: bool,
+    pub seek_hover: bool,
+    pub controls: Vec<ControlLayout>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RowLayout {
+    pub rect: Rect,
+    pub name: String,
+    pub generic: String,
+    pub glyph: String,
+    pub icon: Option<String>,
+    pub image: bool,
+    pub selected: bool,
+    pub hovered: bool,
+    pub confirming: bool,
+    pub emoji: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct LauncherLayout {
+    pub search_rect: Rect,
+    /// Left edge of the query text after horizontal auto-scroll.
+    pub query_origin_x: f32,
+    pub query_top: f32,
+    pub query_clip: Rect,
+    pub selection_range: Option<(usize, usize)>,
+    pub caret: Option<Rect>,
+    pub placeholder: String,
+    pub query: String,
+    pub glyph: Option<(String, Rect, bool)>,
+    pub calc: Option<(String, Rect, bool)>,
+    pub list_rect: Rect,
+    pub rows: Vec<RowLayout>,
+    pub scroll_thumb: Option<Rect>,
+    pub empty_hint: Option<(String, Rect)>,
+    pub splash: Option<(Rect, String, Option<String>)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MenuRowLayout {
+    pub rect: Rect,
+    pub label: String,
+    pub enabled: bool,
+    pub separator: bool,
+    pub checked: bool,
+    pub partial: bool,
+    pub icon: Option<String>,
+    pub hovered: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TrayMenuLayout {
+    pub rect: Rect,
+    pub rows: Vec<MenuRowLayout>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Hit {
+    pub rect: Rect,
+    pub action: Action,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Layout {
+    pub width: f32,
+    pub pill: Rect,
+    pub height_anim: f32,
+    pub bar: Rect,
+    pub workspaces: Vec<(Rect, i32, f32)>,
+    pub workspace_focus: f32,
+    pub date: Option<(Rect, String)>,
+    pub time: (f32, f32, String),
+    pub tray: Vec<(Rect, usize)>,
+    pub tray_icons: Vec<Option<Arc<DecodedImage>>>,
+    pub thumb: Option<Rect>,
+    pub notif_cards: Vec<CardLayout>,
+    /// Visible rectangle of the pinned notification list. QML's list view is
+    /// clipped to its own height, which is smaller than the pill when the list
+    /// overflows or the pill shrinks during a close morph.
+    pub notif_list: Option<Rect>,
+    pub notif_empty: bool,
+    pub notif_reveal: f32,
+    pub notif_compact: bool,
+    pub notif_overflow: bool,
+    pub control_morph: f32,
+    pub volume: Option<VolumeLayout>,
+    pub volume_reveal: f32,
+    pub media: Option<MediaLayout>,
+    pub media_reveal: f32,
+    pub media_close: Option<(Rect, bool)>,
+    pub hero: Option<(Rect, f32, f32)>,
+    pub hero_art: String,
+    pub hero_image: Option<Arc<DecodedImage>>,
+    pub launcher: Option<LauncherLayout>,
+    pub tray_menu: Option<TrayMenuLayout>,
+    pub osd: Option<(Rect, String, f32)>,
+    pub hits: Vec<Hit>,
+}
+
+impl Layout {
+    pub fn hit(&self, x: f32, y: f32) -> Option<Action> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|hit| hit.rect.contains(x, y))
+            .map(|hit| hit.action)
+    }
+}
+
+struct VolumePending {
+    expected: VolumeState,
+    until: Instant,
+}
+
+struct PlayHold {
+    mpd: bool,
+    playing: bool,
+    until: Instant,
+}
+
+struct SeekHold {
+    mpd: bool,
+    target: f64,
+    issued: Instant,
+    until: Instant,
+}
+
+fn volume_states_match(a: &VolumeState, b: &VolumeState) -> bool {
+    a.ready == b.ready && a.muted == b.muted && (a.volume - b.volume).abs() < 0.03
+}
+
+pub struct Shell {
+    pub cfg: Config,
+    pub theme: Theme,
+    pub fonts: FontSet,
+    pub images: ImageStore,
+    /// Scratch surface for the fading notification list. Reused across frames
+    /// so the overflow path does not allocate on every paint.
+    pub notif_buf: Option<Pixmap>,
+    /// Snapshot of the pill background under the volume band, taken before
+    /// notifications are painted so the band can fade notification content
+    /// back to the pill fill without stacking translucent fills.
+    pub volume_mask_buf: Vec<u8>,
+    /// Wrapped notification body lines keyed by (id, body width bits, line cap).
+    /// Cleared whenever the notification list changes; bounded to avoid growth
+    /// while the card width animates through many fractional widths.
+    notif_wrap_cache: RefCell<HashMap<(u32, u32, u8), Arc<Vec<String>>>>,
+    pub tx: Sender<AppEvent>,
+    pub notif: Option<Arc<NotifShared>>,
+    pub surface: Surface,
+    pub closing: Option<Surface>,
+    pub closing_at: Instant,
+    pub hovered: bool,
+    pub preview: bool,
+    pub preview_at: Instant,
+    pub notifications: Vec<Notification>,
+    pub last_notification_id: i64,
+    pub volume: VolumeState,
+    volume_pending: Option<VolumePending>,
+    play_hold: Option<PlayHold>,
+    seek_hold: Option<SeekHold>,
+    pub mpd: MpdState,
+    pub mpris: MprisState,
+    pub last_mpd: bool,
+    pub workspaces: Vec<i32>,
+    pub focused_ws: i32,
+    pub tray_items: Vec<TrayItem>,
+    pub active_tray: Option<String>,
+    pub tray_menu: Vec<TrayMenuEntry>,
+    pub tray_menu_service: String,
+    pub tray_menu_path: String,
+    pub tray_menu_hovered: bool,
+    pub tray_anchor: f32,
+    pub menu_close_at: Option<Instant>,
+    pub launcher: Launcher,
+    pub anims: Anims,
+    pub osd: Option<(String, Instant, bool)>,
+    pub drag: Drag,
+    pub drag_value: f32,
+    pub menu_hover_row: Option<usize>,
+    pub pointer: (f32, f32),
+    pub hover_action: Option<Action>,
+    pub modifiers: Modifiers,
+    caret_visible: bool,
+    caret_next: Instant,
+    pub notif_scroll: f32,
+    pub clock_minute: i64,
+    pub last_minute: i64,
+    pub art_ratio: f32,
+    pub art_path: String,
+    /// True when the previous tick had tweens running, so the first tick
+    /// after they finish paints one final exact-target frame.
+    was_animating: bool,
+    pub dirty: bool,
+}
+
+fn mpd_visually_equal(a: &MpdState, b: &MpdState) -> bool {
+    a.connected == b.connected
+        && a.active == b.active
+        && a.playing == b.playing
+        && a.title == b.title
+        && a.artist == b.artist
+        && a.album == b.album
+        && a.art_url == b.art_url
+        && (a.length - b.length).abs() < 0.1
+        && a.volume == b.volume
+        && a.playlist_length == b.playlist_length
+        && a.song_index == b.song_index
+        && a.repeat == b.repeat
+        && a.song_id == b.song_id
+}
+
+fn mpris_visually_equal(a: &MprisState, b: &MprisState) -> bool {
+    a.bus_name == b.bus_name
+        && a.active == b.active
+        && a.playing == b.playing
+        && a.title == b.title
+        && a.artist == b.artist
+        && a.art_url == b.art_url
+        && (a.length - b.length).abs() < 0.1
+        && a.track_id == b.track_id
+        && a.can_seek == b.can_seek
+        && a.can_next == b.can_next
+        && a.can_previous == b.can_previous
+        && a.can_toggle == b.can_toggle
+}
+
+
+#[cfg(target_os = "linux")]
+fn rss_tag() -> String {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                return rest.trim().to_string();
+            }
+        }
+    }
+    String::new()
+}
+#[cfg(not(target_os = "linux"))]
+fn rss_tag() -> String { String::new() }
+
+impl Shell {
+    fn top_margin(&self) -> f32 {
+        self.cfg.general.top_margin as f32
+    }
+
+    fn bar_height(&self) -> f32 {
+        self.cfg.general.bar_height as f32
+    }
+
+    fn max_rows(&self) -> usize {
+        self.cfg.launcher.max_items.max(1) as usize
+    }
+
+    /// How many launcher rows fit below the bar inside the configured layer
+    /// height (leaving the same bottom breathing room as the pill itself).
+    fn launcher_visible_rows(&self) -> usize {
+        let avail = self.cfg.general.window_height as f32
+            - self.top_margin()
+            - self.bar_height()
+            - self.launcher_search_height()
+            - SEARCH_LIST_GAP
+            - BOTTOM_INSET
+            - 4.0;
+        let fit = ((avail + ITEM_SPACING) / (ITEM_HEIGHT + ITEM_SPACING))
+            .floor()
+            .max(1.0) as usize;
+        self.max_rows().min(fit)
+    }
+
+    pub fn new(cfg: Config, tx: Sender<AppEvent>) -> Self {
+        let dbg = std::env::var_os("HALO_DEBUG").is_some() || std::env::var_os("HALO_MEM_TRACE").is_some();
+        let mem = std::env::var_os("HALO_MEM_TRACE").is_some();
+        if dbg { eprintln!("halo: loading theme{}", if mem { format!(" [{}]", rss_tag()) } else { String::new() }); }
+        let theme = theme::load();
+        if dbg { eprintln!("halo: loading fonts{}", if mem { format!(" [{}]", rss_tag()) } else { String::new() }); }
+        let fonts = FontSet::load(&cfg.general);
+        if mem { eprintln!("halo: mem after fonts [{}]", rss_tag()); }
+        if dbg { eprintln!("halo: indexing icons{}", if mem { format!(" [{}]", rss_tag()) } else { String::new() }); }
+        let images = ImageStore::new();
+        if mem { eprintln!("halo: mem after icons [{}]", rss_tag()); }
+        if dbg { eprintln!("halo: scanning launcher{}", if mem { format!(" [{}]", rss_tag()) } else { String::new() }); }
+        let launcher = Launcher::new();
+        if mem { eprintln!("halo: mem after launcher [{}]", rss_tag()); }
+        if dbg { eprintln!("halo: shell ready{}", if mem { format!(" [{}]", rss_tag()) } else { String::new() }); }
+        let now = Instant::now();
+        let mut shell = Self {
+            cfg,
+            theme,
+            fonts,
+            images,
+            notif_buf: None,
+            volume_mask_buf: Vec::new(),
+            notif_wrap_cache: RefCell::new(HashMap::new()),
+            tx,
+            notif: None,
+            surface: Surface::None,
+            closing: None,
+            closing_at: now,
+            hovered: false,
+            preview: false,
+            preview_at: now,
+            notifications: Vec::new(),
+            last_notification_id: -1,
+            volume: VolumeState::default(),
+            volume_pending: None,
+            play_hold: None,
+            seek_hold: None,
+            mpd: MpdState::default(),
+            mpris: MprisState::default(),
+            last_mpd: true,
+            workspaces: vec![1],
+            focused_ws: 1,
+            tray_items: Vec::new(),
+            active_tray: None,
+            tray_menu: Vec::new(),
+            tray_menu_service: String::new(),
+            tray_menu_path: String::new(),
+            tray_menu_hovered: false,
+            tray_anchor: 0.0,
+            menu_close_at: None,
+            launcher,
+            anims: Anims::new(),
+            osd: None,
+            drag: Drag::None,
+            drag_value: 0.0,
+            menu_hover_row: None,
+            pointer: (0.0, 0.0),
+            hover_action: None,
+            modifiers: Modifiers {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                caps_lock: false,
+                logo: false,
+                num_lock: false,
+            },
+            caret_visible: true,
+            caret_next: now + Duration::from_millis(530),
+            notif_scroll: 0.0,
+            clock_minute: 0,
+            last_minute: 0,
+            art_ratio: 1.0,
+            art_path: String::new(),
+            was_animating: false,
+            dirty: true,
+        };
+        let (w, h) = shell.targets();
+        shell.anims.width.jump(w);
+        shell.anims.height.jump(h);
+        shell.anims.volume.jump(shell.volume.volume);
+        shell.anims.ws_widths[0].jump(WS_WIDTH_ACTIVE);
+        shell.anims.ws_active[0].jump(1.0);
+        shell.anims.volume_reveal.jump(0.0);
+        shell.anims.notif_reveal.jump(0.0);
+        shell.anims.control_morph.jump(1.0);
+        shell.apply_theme_alphas();
+        shell
+    }
+
+    fn apply_theme_alphas(&mut self) {
+        let (pill, card) = if self.cfg.general.blur {
+            let t = self.cfg.general.transparency.clamp(0.0, 1.0);
+            let pill = (255.0 * (1.0 - t)).round().clamp(0.0, 255.0) as u8;
+            // Cards stay a little more opaque than the island itself so text
+            // remains readable while the compositor blur still shows through.
+            let card = (255.0 - (255.0 - pill as f32) * 0.55)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            (pill, card)
+        } else {
+            (255, 255)
+        };
+        self.theme.pill_alpha = pill;
+        self.theme.card_alpha = card;
+    }
+
+    // ------------------------------------------------------------------
+    // Derived state
+
+    pub fn media(&self) -> MediaView {
+        let mpd_active = self.mpd.active && self.mpd.connected;
+        let mpris_active = self.mpris.active;
+        let use_mpd = if self.mpd.playing {
+            true
+        } else if self.mpris.playing {
+            false
+        } else if self.last_mpd {
+            mpd_active || !mpris_active
+        } else {
+            !mpris_active && mpd_active
+        };
+        if use_mpd && mpd_active {
+            MediaView {
+                active: true,
+                playing: self.mpd.playing,
+                title: self.mpd.title.clone(),
+                artist: self.mpd.artist.clone(),
+                length: self.mpd.length,
+                position: self.mpd.position,
+                art_url: self.mpd.art_url.clone(),
+                can_seek: self.mpd.length > 0.0,
+                can_next: self.mpd.active
+                    && self.mpd.playlist_length > 1
+                    && (self.mpd.repeat || self.mpd.song_index < self.mpd.playlist_length - 1),
+                can_previous: self.mpd.active
+                    && self.mpd.playlist_length > 1
+                    && (self.mpd.repeat || self.mpd.song_index > 0),
+                can_toggle: self.mpd.active,
+                mpd: true,
+            }
+        } else if mpris_active {
+            MediaView {
+                active: true,
+                playing: self.mpris.playing,
+                title: self.mpris.title.clone(),
+                artist: self.mpris.artist.clone(),
+                length: self.mpris.length,
+                position: self.mpris.position,
+                art_url: self.mpris.art_url.clone(),
+                can_seek: self.mpris.can_seek,
+                can_next: self.mpris.can_next,
+                can_previous: self.mpris.can_previous,
+                can_toggle: self.mpris.can_toggle,
+                mpd: false,
+            }
+        } else {
+            MediaView::default()
+        }
+    }
+
+    pub fn media_shown(&self) -> bool {
+        self.surface == Surface::Media
+    }
+
+    pub fn show_thumb(&self) -> bool {
+        self.media().active && !self.media_shown()
+    }
+
+    pub fn hero_shown(&self) -> bool {
+        self.media().active
+    }
+
+    fn expanded(&self) -> bool {
+        !self.idle()
+    }
+
+    fn idle(&self) -> bool {
+        self.surface == Surface::None && !self.hovered && !self.preview
+    }
+
+    /// Drive the clock date from the target state rather than the animated
+    /// width: the date now starts expanding with the pill on open and starts
+    /// collapsing with it on close instead of waiting for the width tween to
+    /// finish before the date animation begins.
+    fn wide(&self) -> bool {
+        !self.idle()
+            && self.target_width() > MEDIA_WIDTH
+            && self.surface != Surface::Media
+    }
+
+    fn notifications_visible(&self) -> bool {
+        self.surface == Surface::Notifications
+            || (self.preview_visible())
+    }
+
+    fn preview_visible(&self) -> bool {
+        self.surface == Surface::None
+            && (self.hovered || self.preview)
+            && !self.notifications.is_empty()
+            && (self.closing.is_none() || self.closing == Some(Surface::Notifications))
+    }
+
+    fn volume_visible(&self) -> bool {
+        self.surface == Surface::None
+            && (self.hovered || self.preview)
+            && (self.closing.is_none()
+                || self.closing == Some(Surface::Notifications)
+                || self.closing == Some(Surface::Launcher))
+    }
+
+    fn notif_compact(&self) -> bool {
+        self.surface != Surface::Notifications && self.closing != Some(Surface::Notifications)
+    }
+
+    fn pinned_height(&self) -> f32 {
+        self.bar_height() + self.notif_area_height() + BOTTOM_INSET
+    }
+
+    fn notif_area_height(&self) -> f32 {
+        if self.notifications.is_empty() {
+            return EMPTY_HINT_HEIGHT;
+        }
+        let full = self.full_list_height();
+        full.min(PINNED_LIST_HEIGHT)
+    }
+
+    fn full_list_height(&self) -> f32 {
+        let w = self.target_width_or(self.cfg.notifications.width as f32) - INSET * 2.0;
+        let mut total = 0.0;
+        for (i, n) in self.notifications.iter().enumerate() {
+            total += self.card_height(n, w, false);
+            if i + 1 < self.notifications.len() {
+                total += GAP;
+            }
+        }
+        total
+    }
+
+    fn compact_content_height(&self) -> f32 {
+        match self.notifications.first() {
+            Some(n) => {
+                let w = self.target_width_or(self.cfg.notifications.width as f32) - INSET * 2.0;
+                self.card_height(n, w, true)
+            }
+            None => 0.0,
+        }
+    }
+
+    fn target_width_or(&self, fallback: f32) -> f32 {
+        if self.target_width() > 0.0 {
+            self.target_width()
+        } else {
+            fallback
+        }
+    }
+
+    fn hover_height(&self) -> f32 {
+        let content = self.compact_content_height();
+        self.bar_height() + content + if content > 0.0 { GAP } else { 0.0 } + VOLUME_HEIGHT + BOTTOM_INSET
+    }
+
+    fn launcher_search_height(&self) -> f32 {
+        SEARCH_HEADER_HEIGHT
+    }
+
+    fn launcher_rows(&self) -> usize {
+        self.launcher.result_count().clamp(1, self.launcher_visible_rows())
+    }
+
+    fn launcher_list_height(&self) -> f32 {
+        let rows = self.launcher_rows() as f32;
+        rows * ITEM_HEIGHT + (rows - 1.0).max(0.0) * ITEM_SPACING
+    }
+
+    fn launcher_height(&self) -> f32 {
+        let base = self.bar_height() + self.launcher_search_height();
+        if self.launcher.show_list() {
+            base + SEARCH_LIST_GAP + self.launcher_list_height() + BOTTOM_INSET
+        } else {
+            // Calculator/menu modes hide the list; keep the same bottom
+            // breathing room so the search field never touches the pill edge.
+            base + BOTTOM_INSET
+        }
+    }
+
+    fn media_height(&self) -> f32 {
+        self.bar_height() + self.media_content_height() + BOTTOM_INSET
+    }
+
+    /// Displayed artwork box (width, height) for the media panel. Wide art
+    /// fills the panel width; everything else fits the 200 px slot. The box is
+    /// top-aligned under the bar so there is never a gap above the artwork.
+    fn media_art_size(&self) -> (f32, f32) {
+        let avail = MEDIA_WIDTH - 2.0 * INSET;
+        let mv = self.media();
+        let ratio = if self.art_path == mv.art_url {
+            self.art_ratio.max(0.05)
+        } else {
+            1.0
+        };
+        let wide_enough = ratio >= avail / MEDIA_ART;
+        if wide_enough {
+            (avail, avail / ratio)
+        } else {
+            (MEDIA_ART * ratio, MEDIA_ART)
+        }
+    }
+
+    fn media_content_height(&self) -> f32 {
+        let title_h = self.fonts.line_height(MEDIA_TITLE_PX, true).max(20.0);
+        let artist_h = self.fonts.line_height(MEDIA_ARTIST_PX, false).max(18.0);
+        let (_, art_h) = self.media_art_size();
+        art_h
+            + 12.0
+            + title_h
+            + 2.0
+            + artist_h
+            + 10.0
+            + MEDIA_SLIDER_H
+            + 10.0
+            + MEDIA_CONTROLS_H
+    }
+
+    fn tray_row_width(&self) -> f32 {
+        let n = self.tray_items.len() as f32;
+        if n <= 0.0 {
+            0.0
+        } else {
+            n * TRAY_CARD - (n - 1.0) * TRAY_OVERLAP
+        }
+    }
+
+    fn clock_string(&self) -> (String, String) {
+        let now = chrono::Local::now();
+        (
+            now.format("%H:%M").to_string(),
+            now.format("%a %d %b").to_string(),
+        )
+    }
+
+    fn target_width(&self) -> f32 {
+        match self.surface {
+            Surface::Launcher => self.cfg.launcher.width as f32,
+            Surface::Media => MEDIA_WIDTH,
+            Surface::Notifications => self.cfg.notifications.width as f32,
+            Surface::Tray => self.tray_width(),
+            Surface::None => {
+                if self.hovered || self.preview {
+                    self.hover_width()
+                } else {
+                    self.idle_width()
+                }
+            }
+        }
+    }
+
+    pub fn idle_width(&self) -> f32 {
+        let (time, _) = self.clock_string();
+        let clock_w = self.fonts.measure(&time, CLOCK_PX, true);
+        let show_thumb = self.show_thumb();
+        let tray_has = !self.tray_items.is_empty();
+        let right_content = if show_thumb {
+            TRAY_CARD + self.tray_row_width() - if tray_has { TRAY_OVERLAP } else { 0.0 }
+        } else {
+            self.tray_row_width()
+        };
+        let right_space = TRAY_INSET
+            + if right_content > 0.0 {
+                GAP + right_content
+            } else {
+                0.0
+            };
+        (clock_w + 2.0 * right_space).round().max(112.0)
+    }
+
+    fn hover_width(&self) -> f32 {
+        self.idle_width().max(340.0)
+    }
+
+    fn tray_width(&self) -> f32 {
+        TRAY_MENU_WIDTH
+            .max(self.hover_width())
+            .max(self.tray_anchor)
+    }
+
+    fn target_height(&self) -> f32 {
+        match self.surface {
+            Surface::Launcher => self.launcher_height(),
+            Surface::Media => self.media_height(),
+            Surface::Notifications => self.pinned_height(),
+            Surface::Tray => {
+                self.bar_height() + self.tray_menu_content_height().min(self.tray_menu_max_height()) + BOTTOM_INSET
+            }
+            Surface::None => {
+                if self.hovered || self.preview {
+                    self.hover_height()
+                } else {
+                    self.bar_height()
+                }
+            }
+        }
+    }
+
+    fn tray_menu_content_height(&self) -> f32 {
+        let n = self.tray_menu.len() as f32;
+        if n <= 0.0 {
+            return 0.0;
+        }
+        let separators = self.tray_menu.iter().filter(|e| e.separator).count() as f32;
+        let entries = n - separators;
+        entries * TRAY_ITEM_HEIGHT
+            + separators * 9.0
+            + (n - 1.0) * 4.0
+    }
+
+    fn tray_menu_max_height(&self) -> f32 {
+        (self.cfg.general.window_height as f32
+            - self.top_margin()
+            - self.bar_height()
+            - BOTTOM_INSET
+            - 12.0)
+            .max(120.0)
+    }
+
+    fn targets(&self) -> (f32, f32) {
+        (self.target_width(), self.target_height())
+    }
+
+    fn notif_body_width(&self, n: &Notification, width: f32, compact: bool) -> (f32, usize) {
+        let inner = (width - 2.0 * CARD_PAD - CLOSE_ZONE).max(40.0);
+        let attachment = self.attachment_size(n, compact);
+        let body_w = (inner
+            - NOTIF_ICON
+            - 8.0
+            - attachment.map(|(w, _)| w + 10.0).unwrap_or(0.0))
+        .max(20.0);
+        (body_w, if compact { 2 } else { 3 })
+    }
+
+    fn notif_wrap(&self, n: &Notification, body_w: f32, cap: usize) -> Arc<Vec<String>> {
+        let key = (n.id, body_w.to_bits(), cap as u8);
+        if let Some(lines) = self.notif_wrap_cache.borrow().get(&key) {
+            return lines.clone();
+        }
+        let lines = Arc::new(self.fonts.wrap(&n.body, body_w, NOTIF_BODY_PX, false, cap));
+        let mut cache = self.notif_wrap_cache.borrow_mut();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(key, lines.clone());
+        lines
+    }
+
+    fn card_height(&self, n: &Notification, width: f32, compact: bool) -> f32 {
+        let title_h = self.fonts.line_height(NOTIF_TITLE_PX, true).max(18.0);
+        let line_h = self.fonts.line_height(NOTIF_BODY_PX, false);
+        let attachment = self.attachment_size(n, compact);
+        let (body_w, cap) = self.notif_body_width(n, width, compact);
+        let lines = if n.body.is_empty() {
+            0.0
+        } else {
+            self.notif_wrap(n, body_w, cap).len() as f32 * line_h
+        };
+        let row_h = lines.max(attachment.map(|(_, h)| h).unwrap_or(0.0));
+        CARD_PAD + title_h + 4.0 + row_h + CARD_PAD
+    }
+
+    fn attachment_size(&self, n: &Notification, compact: bool) -> Option<(f32, f32)> {
+        let dims = n.attachment_dims?;
+        let max_w: f32 = if compact { 84.0 } else { 120.0 };
+        let max_h: f32 = if compact { 40.0 } else { 56.0 };
+        let ratio = if dims.1 > 0 {
+            dims.0 as f32 / dims.1 as f32
+        } else {
+            1.0
+        };
+        let w = max_w.min(max_h * ratio);
+        let h = if ratio > 0.0 { w / ratio } else { max_h };
+        Some((w, h))
+    }
+
+    // ------------------------------------------------------------------
+    // Event handling
+
+    pub fn handle(&mut self, event: AppEvent, now: Instant) {
+        match event {
+            AppEvent::Notification(n) => {
+                self.notif_wrap_cache.borrow_mut().clear();
+                let id = n.id as i64;
+                self.notifications.retain(|item| item.id != n.id);
+                self.notifications.insert(0, n.clone());
+                self.notifications.truncate(self.cfg.notifications.history_limit);
+                let is_new = id > self.last_notification_id && self.last_notification_id >= 0;
+                if self.last_notification_id < 0 {
+                    // First notification after startup is still shown as a preview.
+                    self.last_notification_id = id;
+                    if self.surface == Surface::None && !self.hovered {
+                        self.preview = true;
+                        self.preview_at = now;
+                    }
+                } else if is_new {
+                    self.last_notification_id = id;
+                    if self.surface == Surface::None && !self.hovered {
+                        self.preview = true;
+                        self.preview_at = now;
+                    }
+                } else {
+                    self.last_notification_id = id;
+                }
+                self.dirty = true;
+            }
+            AppEvent::NotificationRemoved(id) => {
+                self.notif_wrap_cache.borrow_mut().clear();
+                self.notifications.retain(|item| item.id != id);
+                if self.notifications.is_empty() {
+                    self.preview = false;
+                    self.last_notification_id = -1;
+                }
+                self.notif_scroll = self.notif_scroll.min((self.full_list_height() - PINNED_LIST_HEIGHT).max(0.0));
+                self.dirty = true;
+            }
+            AppEvent::Mpd(mut state) => {
+                if let Some(hold) = &self.play_hold {
+                    if hold.mpd {
+                        if now < hold.until {
+                            state.playing = hold.playing;
+                            if hold.playing {
+                                state.stopped = false;
+                            }
+                        } else {
+                            self.play_hold = None;
+                        }
+                    }
+                }
+                let old_song = self.mpd.song_id.clone();
+                let old_length = self.mpd.length;
+                let track_changed = state.song_id != old_song;
+                if let Some(hold) = &self.seek_hold {
+                    if hold.mpd {
+                        if now >= hold.until
+                            || track_changed
+                            || (old_length > 0.0 && (state.length - old_length).abs() > 0.1)
+                        {
+                            self.seek_hold = None;
+                        } else {
+                            let elapsed = now.duration_since(hold.issued).as_secs_f64();
+                            let expected = (hold.target
+                                + if state.playing { elapsed } else { 0.0 })
+                                .clamp(0.0, state.length.max(0.0));
+                            let tol = 1.0_f64.max(state.length * 0.01);
+                            if (state.position - expected).abs() > tol {
+                                state.position = expected;
+                            } else {
+                                self.seek_hold = None;
+                            }
+                        }
+                    }
+                }
+                if state.playing {
+                    self.last_mpd = true;
+                }
+                let changed = !mpd_visually_equal(&self.mpd, &state);
+                let progress = self.surface == Surface::Media
+                    && (self.mpd.position - state.position).abs() > 0.1;
+                self.mpd = state;
+                self.refresh_art_ratio();
+                let selected_mpd = self.media().mpd;
+                let progress_anim = if self.surface == Surface::Media {
+                    let same_track = selected_mpd
+                        && !track_changed
+                        && (old_length <= 0.0 || (self.mpd.length - old_length).abs() <= 0.1);
+                    self.update_media_progress(now, same_track)
+                } else {
+                    false
+                };
+                if changed || progress || progress_anim {
+                    self.dirty = true;
+                }
+            }
+            AppEvent::Mpris(mut state) => {
+                if let Some(hold) = &self.play_hold {
+                    if !hold.mpd {
+                        if now < hold.until {
+                            state.playing = hold.playing;
+                        } else {
+                            self.play_hold = None;
+                        }
+                    }
+                }
+                let old_track = self.mpris.track_id.clone();
+                let old_length = self.mpris.length;
+                let track_changed = state.track_id != old_track;
+                if let Some(hold) = &self.seek_hold {
+                    if !hold.mpd {
+                        if now >= hold.until
+                            || track_changed
+                            || (old_length > 0.0 && (state.length - old_length).abs() > 0.1)
+                        {
+                            self.seek_hold = None;
+                        } else {
+                            let elapsed = now.duration_since(hold.issued).as_secs_f64();
+                            let expected = (hold.target
+                                + if state.playing { elapsed } else { 0.0 })
+                                .clamp(0.0, state.length.max(0.0));
+                            let tol = 1.0_f64.max(state.length * 0.01);
+                            if (state.position - expected).abs() > tol {
+                                state.position = expected;
+                            } else {
+                                self.seek_hold = None;
+                            }
+                        }
+                    }
+                }
+                if state.playing {
+                    self.last_mpd = false;
+                }
+                let changed = !mpris_visually_equal(&self.mpris, &state);
+                let progress = self.surface == Surface::Media
+                    && (self.mpris.position - state.position).abs() > 0.1;
+                self.mpris = state;
+                self.refresh_art_ratio();
+                let selected_mpd = self.media().mpd;
+                let progress_anim = if self.surface == Surface::Media {
+                    let same_track = !selected_mpd
+                        && !track_changed
+                        && (old_length <= 0.0 || (self.mpris.length - old_length).abs() <= 0.1);
+                    self.update_media_progress(now, same_track)
+                } else {
+                    false
+                };
+                if changed || progress || progress_anim {
+                    self.dirty = true;
+                }
+            }
+            AppEvent::Volume(state) => {
+                let mut ignore = false;
+                if let Some(pending) = &self.volume_pending {
+                    if now < pending.until {
+                        if volume_states_match(&state, &pending.expected) {
+                            self.volume_pending = None;
+                        } else {
+                            ignore = true;
+                        }
+                    } else {
+                        self.volume_pending = None;
+                    }
+                }
+                if !ignore {
+                    let changed = self.volume != state;
+                    self.volume = state;
+                    if changed {
+                        if self.drag == Drag::None {
+                            self.anims.volume.set(
+                                if state.muted { 0.0 } else { state.volume },
+                                self.motion(120.0),
+                                now,
+                            );
+                        }
+                        self.dirty = true;
+                    }
+                }
+            }
+            AppEvent::Hypr(event) => self.handle_hypr(event),
+            AppEvent::Tray(event) => self.handle_tray(event, now),
+            AppEvent::Theme => {
+                // Fonts are independent of the palette; reloading them here
+                // would stall the shell for a second on every theme switch.
+                self.theme = theme::load();
+                self.apply_theme_alphas();
+                self.dirty = true;
+            }
+            AppEvent::Ipc(command) => self.handle_ipc(&command, now),
+            AppEvent::Paste(text) => {
+                if self.surface == Surface::Launcher && !text.is_empty() {
+                    self.launcher.insert_text(&text);
+                    self.reset_caret(now);
+                    self.dirty = true;
+                }
+            }
+            AppEvent::Clipboard(data) => {
+                self.launcher.add_clipboard(data);
+                self.dirty = true;
+            }
+            AppEvent::Tick => {}
+        }
+    }
+
+    fn handle_hypr(&mut self, event: HyprEvent) {
+        let before = (self.focused_ws, self.workspaces.clone());
+        match event {
+            HyprEvent::Focused(id) => {
+                self.focused_ws = id;
+                if !self.workspaces.contains(&id) {
+                    self.workspaces.push(id);
+                    self.workspaces.sort_unstable();
+                }
+            }
+            HyprEvent::Created(id) => {
+                if !self.workspaces.contains(&id) {
+                    self.workspaces.push(id);
+                    self.workspaces.sort_unstable();
+                }
+            }
+            HyprEvent::Destroyed(id) => {
+                self.workspaces.retain(|w| *w != id);
+                if self.focused_ws == id {
+                    self.focused_ws = self.workspaces.first().copied().unwrap_or(1);
+                }
+            }
+            HyprEvent::Workspaces(list) => {
+                self.workspaces = list;
+                if !self.workspaces.contains(&self.focused_ws) {
+                    self.focused_ws = self.workspaces.first().copied().unwrap_or(1);
+                }
+            }
+        }
+        if before != (self.focused_ws, self.workspaces.clone()) {
+            self.dirty = true;
+        }
+    }
+
+    fn handle_tray(&mut self, event: TrayEvent, now: Instant) {
+        match event {
+            TrayEvent::Upsert(item) => {
+                if let Some(existing) = self.tray_items.iter_mut().find(|i| i.service == item.service) {
+                    *existing = item;
+                } else {
+                    self.tray_items.push(item);
+                }
+                self.tray_items.sort_by(|a, b| a.id.cmp(&b.id));
+            }
+            TrayEvent::Remove(service) => {
+                self.tray_items.retain(|i| i.service != service);
+                if self.active_tray.as_deref() == Some(service.as_str()) {
+                    self.close_surface(now);
+                }
+            }
+            TrayEvent::Menu {
+                service,
+                path,
+                entries,
+                ..
+            } => {
+                self.tray_menu = entries;
+                self.tray_menu_service = service;
+                self.tray_menu_path = path;
+                if self.surface == Surface::Tray {
+                    self.dirty = true;
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn handle_ipc(&mut self, command: &str, now: Instant) {
+        let command = command.trim();
+        let mut parts = command.split_whitespace();
+        let head = parts.next().unwrap_or("");
+        match head {
+            "launcher" | "toggleLauncher" => {
+                if self.surface == Surface::Launcher {
+                    self.close_surface(now);
+                } else {
+                    self.open_surface(Surface::Launcher);
+                }
+            }
+            "notifications" | "toggleNotifications" => {
+                if self.surface == Surface::Notifications {
+                    self.close_surface(now);
+                } else {
+                    self.open_surface(Surface::Notifications);
+                }
+            }
+            "media" | "toggleMedia" => {
+                if self.surface == Surface::Media {
+                    self.close_surface(now);
+                } else if self.media().active {
+                    self.open_surface(Surface::Media);
+                }
+            }
+            "tray" => {
+                let index = parts.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                if self.surface == Surface::Tray {
+                    self.close_surface(now);
+                } else {
+                    self.toggle_tray_menu(index, now);
+                }
+            }
+            "close" | "hide" => self.close_surface(now),
+            "volume" => match parts.next().unwrap_or("") {
+                "up" => {
+                    let next = (self.volume.volume + 0.05).min(1.0);
+                    self.volume_apply_local(next, now);
+                    self.show_osd(format!("{:>3}%", (next * 100.0).round() as i32), now);
+                }
+                "down" => {
+                    let next = (self.volume.volume - 0.05).max(0.0);
+                    self.volume_apply_local(next, now);
+                    self.show_osd(format!("{:>3}%", (next * 100.0).round() as i32), now);
+                }
+                "mute" => self.volume_toggle_mute_local(now),
+                other => {
+                    if let Ok(value) = other.parse::<f32>() {
+                        self.volume_apply_local(value, now);
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+
+    pub fn open_surface(&mut self, surface: Surface) {
+        let from_hover = self.surface == Surface::None && (self.hovered || self.preview);
+        self.closing = None;
+        self.surface = surface;
+        self.preview = false;
+        if surface != Surface::Tray {
+            self.active_tray = None;
+            self.tray_anchor = 0.0;
+        }
+        if surface == Surface::Launcher {
+            if !from_hover {
+                // Opening from idle/pinned panels has no volume control to
+                // morph from; start with the search field already in place.
+                self.anims.control_morph.jump(0.0);
+            }
+            self.launcher.reset();
+            self.reset_caret(Instant::now());
+            self.caret_visible = true;
+        } else if surface != Surface::Launcher {
+            // Keep the shared control parked on the volume side when leaving
+            // the launcher/hover pair.
+            if surface != Surface::None {
+                self.anims.control_morph.jump(1.0);
+            }
+        }
+        if surface == Surface::Media {
+            let target = self.media_fraction();
+            self.anims.media_progress.jump(target);
+        }
+        self.dirty = true;
+    }
+
+    pub fn close_surface(&mut self, now: Instant) {
+        if self.surface == Surface::Media {
+            let target = self.media_fraction();
+            self.anims.media_progress.jump(target);
+        }
+        if self.surface != Surface::None {
+            self.closing = Some(self.surface);
+            self.closing_at = now;
+        }
+        self.surface = Surface::None;
+        self.active_tray = None;
+        self.tray_anchor = 0.0;
+        self.drag = Drag::None;
+        self.dirty = true;
+    }
+
+    fn show_osd(&mut self, text: String, now: Instant) {
+        self.osd = Some((text, now, true));
+        self.anims.osd.set(1.0, self.motion(220.0), now);
+    }
+
+    pub fn toggle_tray_menu(&mut self, index: usize, now: Instant) {
+        let Some(item) = self.tray_items.get(index).cloned() else {
+            return;
+        };
+        if self.surface == Surface::Tray && self.active_tray.as_deref() == Some(item.service.as_str()) {
+            self.close_surface(now);
+            return;
+        }
+        self.tray_anchor = self.tray_anchor.max(self.anims.width.value(now));
+        self.active_tray = Some(item.service.clone());
+        self.tray_menu.clear();
+        self.tray_menu_service = item.service.clone();
+        self.tray_menu_path = item.menu_path.clone();
+        self.open_surface(Surface::Tray);
+        tray::fetch_menu(item, self.tx.clone());
+    }
+
+    fn motion(&self, milliseconds: f32) -> f32 {
+        if self.cfg.general.motion {
+            milliseconds / 1000.0
+        } else {
+            0.0
+        }
+    }
+
+    pub fn tick(&mut self, now: Instant) -> bool {
+        let was_dirty = self.dirty;
+        self.dirty = false;
+        let animating = self.anims.active(now);
+        let settling = self.was_animating && !animating;
+
+        // Qt's HoverHandler on the pill updates as the pill's geometry changes;
+        // wl_pointer only sends leave on motion. When a panel collapses out
+        // from under a stationary cursor, drop the stale hover state as soon
+        // as the shrinking pill no longer contains the pointer, otherwise the
+        // island stays parked in the hover band instead of closing.
+        if self.hovered && !self.pointer_in_pill(now) {
+            self.clear_hover(now);
+        }
+
+        // Expire a notification peek before deciding whether there is work to
+        // do; otherwise a static preview keeps the shell redrawing forever.
+        if self.preview && now.duration_since(self.preview_at) >= Duration::from_millis(self.cfg.notifications.preview_ms) {
+            if self.surface == Surface::None && !self.hovered {
+                self.preview = false;
+                self.dirty = true;
+            }
+        }
+
+        // Blink the launcher text caret while its input is visible. This only
+        // ticks the dirty flag twice a second, and never runs while idle.
+        if self.surface == Surface::Launcher && self.launcher.splash.is_none() {
+            if now >= self.caret_next {
+                self.caret_visible = !self.caret_visible;
+                self.caret_next = now + Duration::from_millis(530);
+                self.dirty = true;
+            }
+        } else {
+            self.caret_visible = false;
+        }
+
+        // Nothing is animating and no event arrived since the previous frame.
+        // Recomputing layout targets (font measurements, clock formatting) at
+        // 60 Hz while idle is what kept a core busy; skip until the wall clock
+        // moves to the next second so the minute can roll over.
+        let quiescent = !was_dirty
+            && !self.dirty
+            && !animating
+            && !settling
+            && self.closing.is_none()
+            && self.menu_close_at.is_none()
+            && self.osd.is_none()
+            && self.launcher.splash.is_none();
+        if quiescent {
+            let minute = chrono::Local::now().timestamp() / 60;
+            if minute == self.last_minute {
+                return false;
+            }
+            self.last_minute = minute;
+        } else {
+            self.last_minute = chrono::Local::now().timestamp() / 60;
+            if settling {
+                // A tween just reached its target. Paint once more at the exact
+                // final values instead of leaving the last sub-frame off.
+                self.dirty = true;
+            }
+            self.was_animating = animating;
+        }
+
+        if let Some(closing) = self.closing {
+            if now.duration_since(self.closing_at) >= Duration::from_millis(280) {
+                self.closing = None;
+                if closing == Surface::Launcher {
+                    self.launcher.reset();
+                    self.fonts.release_emoji();
+                }
+                if closing == Surface::Tray {
+                    self.tray_menu.clear();
+                }
+                if closing == Surface::Media {
+                    let art = self.media().art_url;
+                    let path = art.strip_prefix("file://").unwrap_or(&art);
+                    self.images.drop_path_above(path, 128);
+                }
+                // The fade tween can still be a hair above zero when the close
+                // times out; without one final clean frame those last faded
+                // pixels stay on screen forever (nothing else redraws).
+                self.dirty = true;
+                unsafe { libc::malloc_trim(0); }
+            }
+        }
+
+        if let Some(at) = self.menu_close_at {
+            if now >= at {
+                self.menu_close_at = None;
+                if self.surface == Surface::Tray && !self.hovered && !self.tray_menu_hovered {
+                    self.close_surface(now);
+                }
+            }
+        }
+
+        if let Some((_, started, shown)) = &self.osd {
+            if *shown && now.duration_since(*started) >= Duration::from_millis(900) {
+                self.osd = Some((self.osd.as_ref().unwrap().0.clone(), *started, false));
+                self.anims.osd.set(0.0, self.motion(220.0), now);
+            }
+        }
+        if let Some((_, started, shown)) = &self.osd {
+            if !*shown && now.duration_since(*started) >= Duration::from_millis(1200) {
+                self.osd = None;
+                // Repaint once without it so the faded frame cannot linger.
+                self.dirty = true;
+            }
+        }
+
+        if self.launcher.splash.is_some() && self.launcher.splash_done() {
+            self.launcher.splash = None;
+            self.close_surface(now);
+        }
+
+        let minute = chrono::Local::now().format("%H%M").to_string().parse::<i64>().unwrap_or(0);
+        if minute != self.clock_minute {
+            self.clock_minute = minute;
+            self.dirty = true;
+        }
+
+        let (tw, th) = self.targets();
+        let dur = self.motion(240.0);
+        self.anims.width.set(tw, dur, now);
+        self.anims.height.set(th, dur, now);
+
+        let wide = self.wide();
+        let date_w = if wide {
+            let (_, date) = self.clock_string();
+            self.fonts.measure(&date, DATE_PX, true).ceil()
+        } else {
+            0.0
+        };
+        self.anims.date.set(date_w, self.motion(220.0), now);
+        self.anims
+            .date_gap
+            .set(if wide { 8.0 } else { 0.0 }, self.motion(220.0), now);
+        self.anims
+            .workspaces
+            .set(if self.expanded() { 1.0 } else { 0.0 }, self.motion(220.0), now);
+        let ws_dur = self.motion(120.0);
+        for i in 0..5 {
+            let focused = self.focused_ws == (i + 1) as i32;
+            self.anims.ws_widths[i].set(
+                if focused { WS_WIDTH_ACTIVE } else { WS_WIDTH_IDLE },
+                ws_dur,
+                now,
+            );
+            self.anims.ws_active[i].set(if focused { 1.0 } else { 0.0 }, ws_dur, now);
+        }
+        self.anims.notif_reveal.set(
+            if self.notifications_visible() { 1.0 } else { 0.0 },
+            self.motion(220.0),
+            now,
+        );
+        self.anims.volume_reveal.set(
+            if self.volume_visible() { 1.0 } else { 0.0 },
+            self.motion(120.0),
+            now,
+        );
+        // Search input (0) <-> volume slider (1): launcher opens toward the
+        // input, dismissing it toward the hover volume card.
+        self.anims.control_morph.set(
+            if self.surface == Surface::Launcher { 0.0 } else { 1.0 },
+            self.motion(240.0),
+            now,
+        );
+        self.anims.media_reveal.set(
+            if self.surface == Surface::Media { 1.0 } else { 0.0 },
+            self.motion(220.0),
+            now,
+        );
+        self.anims.hero.set(
+            if self.media_shown() { 1.0 } else { 0.0 },
+            self.motion(240.0),
+            now,
+        );
+        self.anims.hero_opacity.set(
+            if self.hero_shown() { 1.0 } else { 0.0 },
+            self.motion(220.0),
+            now,
+        );
+        let media = self.media();
+        let dimmed = media.active
+            && !media.playing
+            && !(self.show_thumb() && self.hover_action == Some(Action::Thumb));
+        self.anims
+            .media_dim
+            .set(if dimmed { 1.0 } else { 0.0 }, self.motion(220.0), now);
+        if self.drag == Drag::None {
+            self.anims.volume.set(
+                if self.volume.muted { 0.0 } else { self.volume.volume },
+                self.motion(120.0),
+                now,
+            );
+        }
+
+        let redraw = was_dirty
+            || self.dirty
+            || self.anims.active(now)
+            || self.closing.is_some()
+            || self.menu_close_at.is_some()
+            || self.osd.is_some()
+            || self.launcher.splash.is_some();
+        if redraw && std::env::var_os("HALO_DEBUG").is_some() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static N: AtomicU64 = AtomicU64::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+            if n % 60 == 1 {
+                eprintln!(
+                    "halo: tick redraw {n}: was_dirty={was_dirty} dirty={} anim={} preview={} closing={} menu={} osd={} splash={} tweens=[{},{},{},{},{},{},{},{},{},{},{}]",
+                    self.dirty,
+                    self.anims.active(now),
+                    self.preview,
+                    self.closing.is_some(),
+                    self.menu_close_at.is_some(),
+                    self.osd.is_some(),
+                    self.launcher.splash.is_some(),
+                    self.anims.width.active(now),
+                    self.anims.height.active(now),
+                    self.anims.date.active(now),
+                    self.anims.workspaces.active(now),
+                    self.anims.notif_reveal.active(now),
+                    self.anims.volume_reveal.active(now),
+                    self.anims.media_reveal.active(now),
+                    self.anims.hero.active(now),
+                    self.anims.hero_opacity.active(now),
+                    self.anims.osd.active(now),
+                    self.anims.volume.active(now),
+                );
+            }
+        }
+        redraw
+    }
+
+    // ------------------------------------------------------------------
+    // Layout
+
+    pub fn layout(&mut self, now: Instant) -> Layout {
+        let width = self.cfg.general.window_width as f32;
+        let w = self.anims.width.value(now).max(1.0);
+        let h = self.anims.height.value(now).max(1.0);
+        // Keep the fractional x: the QML island is centre-anchored, so during
+        // width tweens both edges move by fractions of a pixel. Rounding here
+        // made the pill jump sideways one pixel at a time.
+        let pill = Rect::new((width - w) / 2.0, self.top_margin(), w, h);
+        let mut layout = Layout {
+            width,
+            pill,
+            height_anim: h,
+            control_morph: self.anims.control_morph.value(now).clamp(0.0, 1.0),
+            bar: Rect::new(pill.x, pill.y, w, self.bar_height()),
+            ..Default::default()
+        };
+
+        self.layout_bar(&mut layout, now);
+        self.layout_notifications(&mut layout, now);
+        self.layout_volume(&mut layout, now);
+        self.layout_media(&mut layout, now);
+        self.layout_launcher(&mut layout);
+        self.layout_tray_menu(&mut layout);
+        self.layout_hero(&mut layout, now);
+        self.layout_osd(&mut layout, now);
+        layout
+    }
+
+    fn layout_bar(&mut self, layout: &mut Layout, now: Instant) {
+        let bar = layout.bar;
+        let w = bar.w;
+        let focus = self.anims.workspaces.value(now);
+        layout.workspace_focus = focus;
+
+        layout.hits.push(Hit {
+            rect: bar,
+            action: Action::Bar,
+        });
+
+        let mut x = bar.x + WORKSPACE_INSET;
+        let mut dots = Vec::with_capacity(5);
+        for i in 0..5 {
+            let id = (i + 1) as i32;
+            let dw = self.anims.ws_widths[i]
+                .value(now)
+                .clamp(WS_WIDTH_IDLE, WS_WIDTH_ACTIVE);
+            let active = self.anims.ws_active[i].value(now).clamp(0.0, 1.0);
+            let rect = Rect::new(
+                x,
+                bar.y + (self.bar_height() - WS_HEIGHT) / 2.0,
+                dw,
+                WS_HEIGHT,
+            );
+            dots.push((rect, id, active));
+            if focus > 0.001 {
+                layout.hits.push(Hit {
+                    rect: Rect::new(x - 4.0, bar.y + 4.0, dw + 8.0, self.bar_height() - 8.0),
+                    action: Action::Workspace(id),
+                });
+            }
+            x += dw + WS_GAP;
+        }
+        layout.workspaces = dots;
+
+        // clock: one consistent size whether collapsed or expanded.
+        let (time, date) = self.clock_string();
+        let time_w = self.fonts.measure(&time, CLOCK_PX, true);
+        let date_w = self.anims.date.value(now);
+        let spacing = self.anims.date_gap.value(now);
+        let total = date_w + spacing + time_w;
+        let start = bar.x + (w - total) / 2.0;
+        let line = self.fonts.line_height(CLOCK_PX, true);
+        let top = bar.y + (self.bar_height() - line) / 2.0;
+        if date_w > 0.5 {
+            layout.date = Some((Rect::new(start, top, date_w, line), date));
+        }
+        layout.time = (start + date_w + spacing, top, time);
+
+        // tray
+        let show_thumb = self.show_thumb();
+        let show_media_close = self.surface == Surface::Media;
+        let tray_has = !self.tray_items.is_empty();
+        let row_w = self.tray_row_width();
+        let margin = TRAY_INSET
+            + if (show_thumb || show_media_close) && tray_has {
+                TRAY_CARD - TRAY_OVERLAP
+            } else {
+                0.0
+            };
+        let tray_x = bar.x + w - margin - row_w;
+        let mut tray = Vec::new();
+        let mut tray_icons = Vec::new();
+        for (i, item) in self.tray_items.iter().enumerate() {
+            let x = tray_x + i as f32 * (TRAY_CARD - TRAY_OVERLAP);
+            let rect = Rect::new(x, bar.y + (self.bar_height() - TRAY_CARD) / 2.0, TRAY_CARD, TRAY_CARD);
+            layout.hits.push(Hit {
+                rect,
+                action: Action::TrayIcon(i),
+            });
+            tray.push((rect, i));
+            let icon = if let Some(pixmap) = &item.pixmap {
+                Some(pixmap.clone())
+            } else if !item.icon_name.is_empty() {
+                // QML renders tray artwork with sourceSize = 20 (trayIcon).
+                self.images.image(&item.icon_name, TRAY_ICON as u32)
+            } else {
+                None
+            };
+            tray_icons.push(icon);
+        }
+        layout.tray = tray;
+        layout.tray_icons = tray_icons;
+
+        if show_media_close {
+            // The media panel replaces the top-bar preview thumbnail with a
+            // close button, so it docks in the same 40 px slot.
+            let rect = Rect::new(
+                bar.x + w - TRAY_INSET - TRAY_CARD,
+                bar.y + (self.bar_height() - TRAY_CARD) / 2.0,
+                TRAY_CARD,
+                TRAY_CARD,
+            );
+            layout.media_close =
+                Some((rect, self.hover_action == Some(Action::MediaClose)));
+            layout.hits.push(Hit {
+                rect,
+                action: Action::MediaClose,
+            });
+        }
+
+        let t = self.anims.hero.value(now);
+        let hero_opacity = self.anims.hero_opacity.value(now);
+        if self.media().active && hero_opacity > 0.001 && t < 0.999 {
+            let small = Rect::new(
+                tray_x + row_w - TRAY_OVERLAP,
+                bar.y + (self.bar_height() - TRAY_CARD) / 2.0,
+                TRAY_CARD,
+                TRAY_CARD,
+            );
+            layout.thumb = Some(small);
+            if self.show_thumb() {
+                layout.hits.push(Hit {
+                    rect: small,
+                    action: Action::Thumb,
+                });
+            }
+        }
+    }
+
+    fn layout_notifications(&mut self, layout: &mut Layout, now: Instant) {
+        let reveal = self.anims.notif_reveal.value(now);
+        layout.notif_reveal = reveal;
+        layout.notif_compact = self.notif_compact();
+        if reveal <= 0.001 || !self.notifications_visible() {
+            return;
+        }
+        let card_w = layout.bar.w - 2.0 * INSET;
+        let x = layout.pill.x + INSET;
+        let mut y = layout.pill.y + self.bar_height();
+        let compact = layout.notif_compact;
+        if compact {
+            if let Some(n) = self.notifications.first() {
+                let ch = self.card_height(n, card_w, true);
+                layout.notif_cards.push(self.card(n, Rect::new(x, y, card_w, ch), true));
+            }
+        } else if self.notifications.is_empty() {
+            layout.notif_empty = true;
+        } else {
+            let area = Rect::new(x, y, card_w, self.notif_area_height());
+            let total = self.full_list_height();
+            layout.notif_overflow = total > area.h + 1.0;
+            layout.notif_list = Some(area);
+            layout.hits.push(Hit {
+                rect: area,
+                action: Action::NotificationBody(0),
+            });
+            y -= self.notif_scroll;
+            for n in &self.notifications {
+                let ch = self.card_height(n, card_w, false);
+                let rect = Rect::new(x, y, card_w, ch);
+                if rect.bottom() >= area.y && rect.y <= area.bottom() {
+                    layout.notif_cards.push(self.card(n, rect, false));
+                }
+                y += ch + GAP;
+            }
+            // The body hit covers the list; card-specific hits above were added
+            // later so they win.
+        }
+        self.add_card_hits(layout);
+    }
+
+    fn card(&self, n: &Notification, rect: Rect, compact: bool) -> CardLayout {
+        let attachment = if n.attachment.is_some() {
+            self.attachment_size(n, compact).map(|(w, h)| {
+                Rect::new(
+                    rect.right() - CARD_PAD - CLOSE_ZONE - w,
+                    rect.y
+                        + CARD_PAD
+                        + self.fonts.line_height(NOTIF_TITLE_PX, true).max(18.0)
+                        + 4.0,
+                    w,
+                    h,
+                )
+            })
+        } else {
+            None
+        };
+        let close_hover = self.hover_action == Some(Action::NotificationClose(n.id));
+        let (body_w, cap) = self.notif_body_width(n, rect.w, compact);
+        let body_lines = if n.body.is_empty() {
+            Arc::new(Vec::new())
+        } else {
+            self.notif_wrap(n, body_w, cap)
+        };
+        CardLayout {
+            rect,
+            id: n.id,
+            summary: n.summary.clone(),
+            icon: n.icon.clone(),
+            attachment: n.attachment.clone(),
+            attachment_rect: attachment,
+            close_hover,
+            body_lines,
+        }
+    }
+
+    fn add_card_hits(&self, layout: &mut Layout) {
+        for card in &layout.notif_cards {
+            let close = Rect::new(card.rect.right() - CLOSE_ZONE, card.rect.y, CLOSE_ZONE, card.rect.h);
+            if let Some(attach) = card.attachment_rect {
+                layout.hits.push(Hit {
+                    rect: attach,
+                    action: Action::NotificationAttachment(card.id),
+                });
+            }
+            layout.hits.push(Hit {
+                rect: Rect::new(card.rect.x, card.rect.y, card.rect.w - CLOSE_ZONE, card.rect.h),
+                action: Action::NotificationBody(card.id),
+            });
+            layout.hits.push(Hit {
+                rect: close,
+                action: Action::NotificationClose(card.id),
+            });
+        }
+    }
+
+    fn layout_volume(&mut self, layout: &mut Layout, now: Instant) {
+        let morph = layout.control_morph;
+        let show_for_launcher = self.surface == Surface::Launcher && morph > 0.001;
+        if !self.volume_visible() && !show_for_launcher {
+            return;
+        }
+        let reveal = self.anims.volume_reveal.value(now) * morph;
+        layout.volume_reveal = reveal;
+        if reveal <= 0.001 {
+            return;
+        }
+        let search_rect = self.search_target_rect(layout);
+        let volume_rect = self.volume_target_rect(layout);
+        let rect = Self::lerp_rect(search_rect, volume_rect, morph);
+        let radius = (SEARCH_FIELD_HEIGHT * 0.5)
+            + (CARD_RADIUS - SEARCH_FIELD_HEIGHT * 0.5) * morph;
+        // Plain leading glyph, left-aligned exactly like the workspace shapes
+        // above; the hit target is slightly wider than the glyph itself.
+        let mute = Rect::new(
+            rect.x + 8.0,
+            rect.y + (rect.h - 28.0) / 2.0,
+            28.0,
+            28.0,
+        );
+        let pad = 12.0;
+        let percent_w = 44.0;
+        let track_x = mute.right() + 6.0;
+        let track_w = (rect.right() - pad - percent_w - 8.0 - track_x).max(10.0);
+        let track = Rect::new(
+            track_x,
+            rect.y + (rect.h - SLIDER_TRACK_H) / 2.0,
+            track_w,
+            SLIDER_TRACK_H,
+        );
+        let percent_value = if self.drag == Drag::Volume {
+            self.drag_value
+        } else {
+            self.anims.volume.value(now)
+        };
+        let percent = if !self.volume.ready {
+            "-".to_string()
+        } else if self.volume.muted {
+            "muted".to_string()
+        } else {
+            format!("{}%", (percent_value * 100.0).round() as i32)
+        };
+        let glyph = if !self.volume.ready {
+            "\u{f0581}".to_string()
+        } else if self.volume.muted {
+            "\u{f0e08}".to_string()
+        } else {
+            let p = (percent_value * 100.0).round() as i32;
+            if p == 0 {
+                "\u{f0581}".to_string()
+            } else if p < 34 {
+                "\u{f057f}".to_string()
+            } else if p < 67 {
+                "\u{f0580}".to_string()
+            } else {
+                "\u{f057e}".to_string()
+            }
+        };
+        if morph > 0.05 {
+            layout.hits.push(Hit {
+                rect: mute,
+                action: Action::VolumeMute,
+            });
+            layout.hits.push(Hit {
+                rect: Rect::new(track.x, track.y - 12.0, track.w, track.h + 24.0),
+                action: Action::VolumeTrack,
+            });
+        }
+        layout.volume = Some(VolumeLayout {
+            rect,
+            radius,
+            track,
+            mute,
+            glyph,
+            percent,
+            muted: self.volume.muted,
+            display: percent_value,
+            track_hover: self.hover_action == Some(Action::VolumeTrack)
+                || self.drag == Drag::Volume,
+        });
+    }
+
+    fn layout_media(&mut self, layout: &mut Layout, now: Instant) {
+        let reveal = self.anims.media_reveal.value(now);
+        layout.media_reveal = reveal;
+        if reveal <= 0.001 {
+            return;
+        }
+        let mv = self.media();
+        let side = INSET;
+        let content_x = layout.pill.x + side;
+        let content_w = layout.bar.w - 2.0 * side;
+        let title_lh = self.fonts.line_height(MEDIA_TITLE_PX, true).max(20.0);
+        let artist_lh = self.fonts.line_height(MEDIA_ARTIST_PX, false).max(18.0);
+        let (_, art_h) = self.media_art_size();
+        let top = layout.pill.y + self.bar_height();
+        let art_top = top;
+        let title_y = art_top + art_h + 12.0;
+        let artist_y = title_y + title_lh + 2.0;
+        let slider_y = artist_y + artist_lh + 10.0;
+        let controls_y = slider_y + MEDIA_SLIDER_H + 10.0;
+        let time_w = self.fonts.measure("00:00", MEDIA_TIME_PX, true).ceil().max(30.0);
+        let track_x = content_x + time_w + 18.0;
+        let track_w = (content_w - 2.0 * (time_w + 18.0)).max(10.0);
+        let track = Rect::new(
+            track_x,
+            slider_y + (MEDIA_SLIDER_H - SLIDER_TRACK_H) / 2.0,
+            track_w,
+            SLIDER_TRACK_H,
+        );
+        let progress = if self.drag == Drag::Seek {
+            self.drag_value
+        } else if mv.length > 0.0 {
+            (mv.position / mv.length).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let display_progress = if self.drag == Drag::Seek {
+            self.drag_value.clamp(0.0, 1.0)
+        } else {
+            self.anims.media_progress.value(now).clamp(0.0, 1.0)
+        };
+        let elapsed = format_time(progress as f64 * mv.length);
+        let total = if mv.length > 0.0 {
+            format_time(mv.length)
+        } else {
+            "--:--".to_string()
+        };
+        let mut controls = Vec::new();
+        let buttons = [
+            (Action::MediaPrevious, "\u{f048}", 18.0, mv.can_previous, false),
+            (
+                Action::MediaPlay,
+                if mv.playing { "\u{f04c}" } else { "\u{f04b}" },
+                20.0,
+                mv.can_toggle,
+                true,
+            ),
+            (Action::MediaNext, "\u{f051}", 18.0, mv.can_next, false),
+        ];
+        let gap = 20.0;
+        let box_w = 44.0;
+        let row_w = box_w * 3.0 + gap * 2.0;
+        let mut bx = layout.pill.x + (layout.bar.w - row_w) / 2.0;
+        for (action, glyph, size, enabled, filled) in buttons {
+            let rect = Rect::new(
+                bx,
+                controls_y + (MEDIA_CONTROLS_H - 36.0) / 2.0,
+                box_w,
+                MEDIA_CONTROLS_H,
+            );
+            let hovered = self.hover_action == Some(action);
+            if enabled {
+                layout.hits.push(Hit { rect, action });
+            }
+            controls.push(ControlLayout {
+                rect,
+                glyph: glyph.to_string(),
+                size,
+                enabled,
+                hovered,
+                filled,
+            });
+            bx += box_w + gap;
+        }
+        if mv.can_seek {
+            layout.hits.push(Hit {
+                rect: Rect::new(track_x, slider_y, track_w, MEDIA_SLIDER_H),
+                action: Action::MediaSeek,
+            });
+        }
+        layout.media = Some(MediaLayout {
+            title: mv.title.clone(),
+            artist: mv.artist.clone(),
+            title_rect: Rect::new(content_x, title_y, content_w, title_lh),
+            artist_rect: Rect::new(content_x, artist_y, content_w, artist_lh),
+            elapsed,
+            total,
+            elapsed_rect: Rect::new(content_x, slider_y, time_w, MEDIA_SLIDER_H),
+            total_rect: Rect::new(content_x + content_w - time_w, slider_y, time_w, MEDIA_SLIDER_H),
+            track,
+            progress: display_progress,
+            can_seek: mv.can_seek,
+            seek_hover: self.hover_action == Some(Action::MediaSeek),
+            controls,
+        });
+    }
+
+    fn layout_hero(&mut self, layout: &mut Layout, now: Instant) {
+        let mv = self.media();
+        let opacity = self.anims.hero_opacity.value(now);
+        if !mv.active || opacity <= 0.001 {
+            return;
+        }
+        let t = self.anims.hero.value(now);
+        let (_, art_h) = self.media_art_size();
+        let avail = layout.bar.w - 2.0 * INSET;
+        let ratio = if self.art_path == mv.art_url {
+            self.art_ratio.max(0.05)
+        } else {
+            1.0
+        };
+        let wide_enough = ratio >= avail / MEDIA_ART;
+        let big_w = if wide_enough { avail } else { MEDIA_ART * ratio };
+        let big_h = art_h.min(MEDIA_ART);
+        let small = Rect::new(
+            layout.pill.x + layout.bar.w - TRAY_INSET - TRAY_CARD,
+            layout.pill.y + (self.bar_height() - TRAY_CARD) / 2.0,
+            TRAY_CARD,
+            TRAY_CARD,
+        );
+        let big = Rect::new(
+            layout.pill.x + (layout.bar.w - big_w) / 2.0,
+            layout.pill.y + self.bar_height(),
+            big_w,
+            big_h,
+        );
+        let lerp = |a: f32, b: f32| a + (b - a) * t;
+        let rect = Rect::new(
+            lerp(small.x, big.x),
+            lerp(small.y, big.y),
+            lerp(small.w, big.w),
+            lerp(small.h, big.h),
+        );
+        let radius = TRAY_CARD / 2.0 + (ART_RADIUS - TRAY_CARD / 2.0) * t;
+        let dim = self.anims.media_dim.value(now).clamp(0.0, 1.0);
+        layout.hero = Some((rect, radius, dim));
+        layout.hero_art = mv.art_url.clone();
+        let art_path = mv.art_url.strip_prefix("file://").unwrap_or(&mv.art_url).to_string();
+        if !art_path.is_empty() && !art_path.starts_with("http") {
+            // The idle pill only shows a 28 px thumbnail; decoding the full
+            // 512 px artwork there cost ~0.6 MB RSS for an image never shown
+            // until the media panel (or its morph) is open.
+            let full = self.surface == Surface::Media
+                || self.closing == Some(Surface::Media)
+                || t > 0.01;
+            let target = if full { 512 } else { 128 };
+            layout.hero_image = self.images.image_path(&art_path, target);
+        }
+        if self.show_thumb() && t < 0.5 {
+            layout.hits.push(Hit {
+                rect,
+                action: Action::Thumb,
+            });
+        }
+    }
+
+    /// Search bar rect for the current pill geometry.
+    fn search_target_rect(&self, layout: &Layout) -> Rect {
+        let search_h = self.launcher_search_height();
+        let w = layout.bar.w - 2.0 * INSET;
+        Rect::new(
+            layout.pill.x + INSET,
+            layout.pill.y + self.bar_height() + (search_h - SEARCH_FIELD_HEIGHT) / 2.0,
+            w,
+            SEARCH_FIELD_HEIGHT,
+        )
+    }
+
+    /// Hover volume card rect. While the launcher and hover states morph into
+    /// each other, anchor the shared control to the final hover height rather
+    /// than the animated pill height. Otherwise both the pill height and the
+    /// morph move the control and it visibly dips down then back up.
+    fn volume_target_rect(&self, layout: &Layout) -> Rect {
+        let w = layout.bar.w - 2.0 * INSET;
+        let base_height = if self.surface == Surface::Launcher
+            || self.closing == Some(Surface::Launcher)
+        {
+            self.hover_height()
+        } else {
+            layout.height_anim
+        };
+        Rect::new(
+            layout.pill.x + INSET,
+            layout.pill.y + base_height - BOTTOM_INSET - VOLUME_HEIGHT,
+            w,
+            VOLUME_HEIGHT,
+        )
+    }
+
+    fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
+        let t = t.clamp(0.0, 1.0);
+        Rect::new(
+            a.x + (b.x - a.x) * t,
+            a.y + (b.y - a.y) * t,
+            a.w + (b.w - a.w) * t,
+            a.h + (b.h - a.h) * t,
+        )
+    }
+
+    fn layout_launcher(&mut self, layout: &mut Layout) {
+        let visible = self.surface == Surface::Launcher || self.closing == Some(Surface::Launcher);
+        if !visible {
+            return;
+        }
+        let x = layout.pill.x;
+        let y = layout.pill.y + self.bar_height();
+        let w = layout.bar.w;
+        let search_h = self.launcher_search_height();
+        // M3 filled search bar inside a compact header. During the
+        // launcher <-> hover transition the same rect morphs into the volume
+        // card at the bottom of the pill.
+        let search_rect = self.search_target_rect(layout);
+        let volume_rect = self.volume_target_rect(layout);
+        let field = Self::lerp_rect(search_rect, volume_rect, layout.control_morph);
+        let active = self.surface == Surface::Launcher;
+        let mode = self.launcher.mode;
+        let leading = match mode {
+            Mode::Normal => ("\u{f002}", false),
+            Mode::Menu => ("\u{f105}", true),
+            Mode::Calc => ("\u{f1ec}", true),
+            Mode::Emoji => ("\u{f118}", true),
+            Mode::Clipboard => ("\u{f0c5}", true),
+        };
+        let glyph_rect = Rect::new(
+            field.x + 10.0,
+            field.y + (field.h - 28.0) / 2.0,
+            28.0,
+            28.0,
+        );
+        let glyph = Some((
+            leading.0.to_string(),
+            glyph_rect,
+            leading.1,
+        ));
+        let text_x = glyph_rect.right() + 8.0;
+        let text_right = field.right() - 14.0;
+        let calc = if mode == Mode::Calc {
+            let text = if !self.launcher.calc_value.is_empty() {
+                format!("= {}", self.launcher.calc_value)
+            } else if !self.launcher.query.trim().is_empty() {
+                "= ?".to_string()
+            } else {
+                String::new()
+            };
+            if text.is_empty() {
+                None
+            } else {
+                let tw = self.fonts.measure(&text, SEARCH_TEXT_PX, true);
+                let calc_lh = self.fonts.line_height(SEARCH_TEXT_PX, true);
+                Some((
+                    text,
+                    Rect::new(
+                        text_right - tw,
+                        field.y + (field.h - calc_lh) / 2.0,
+                        tw,
+                        calc_lh,
+                    ),
+                    !self.launcher.calc_value.is_empty(),
+                ))
+            }
+        } else {
+            None
+        };
+        let query = self.launcher.query.clone();
+        let mut cursor = self.launcher.cursor.min(query.len());
+        while cursor > 0 && !query.is_char_boundary(cursor) {
+            cursor -= 1;
+        }
+        let selection_range = self.launcher.selection();
+        let calc_w = calc.as_ref().map(|(_, r, _)| r.w).unwrap_or(0.0);
+        let line_h = self.fonts.line_height(SEARCH_TEXT_PX, true);
+        let query_top = field.y + (field.h - line_h) / 2.0;
+        let query_left = text_x;
+        let query_right = text_right
+            - if calc.is_some() {
+                calc_w + 10.0
+            } else {
+                0.0
+            };
+        let avail_w = (query_right - query_left).max(1.0);
+        let full_w = self.fonts.measure(&query, SEARCH_TEXT_PX, true);
+        let caret_offset = self.fonts.measure(&query[..cursor], SEARCH_TEXT_PX, true);
+        let usable = (avail_w - 4.0).max(1.0);
+        let scroll = if full_w <= usable {
+            0.0
+        } else {
+            (caret_offset - usable).clamp(0.0, (full_w - usable).max(0.0))
+        };
+        let query_origin_x = query_left - scroll;
+        let query_clip = Rect::new(
+            query_left,
+            field.y + 3.0,
+            avail_w,
+            field.h - 6.0,
+        );
+        let show_caret = self.surface == Surface::Launcher
+            && self.launcher.splash.is_none()
+            && self.caret_visible
+            && selection_range.is_none();
+        let caret = show_caret.then(|| {
+            Rect::new(
+                query_origin_x + caret_offset,
+                query_top + 2.0,
+                2.0,
+                (line_h - 4.0).max(4.0),
+            )
+        });
+        let list_y = y + search_h + SEARCH_LIST_GAP;
+        let list_h = if self.launcher.show_list() {
+            self.launcher_list_height()
+        } else {
+            0.0
+        };
+        let list = Rect::new(x + INSET, list_y, w - 2.0 * INSET, list_h);
+        let mut rows = Vec::new();
+        if active && self.launcher.show_list() {
+            let results = &self.launcher.results;
+            let scroll = self.launcher.scroll;
+            for (i, entry) in results.iter().enumerate() {
+                let ry = list_y + (i as f32 - scroll) * (ITEM_HEIGHT + ITEM_SPACING);
+                if ry + ITEM_HEIGHT < list_y - 1.0 || ry > list_y + list_h + 1.0 {
+                    continue;
+                }
+                let rect = Rect::new(list.x, ry, list.w, ITEM_HEIGHT);
+                let image = entry.kind == EntryKind::ClipboardImage;
+                let icon = match entry.kind {
+                    EntryKind::App => entry
+                        .app_index
+                        .and_then(|idx| self.launcher.apps.get(idx))
+                        .map(|app| app.icon.clone())
+                        .filter(|s| !s.is_empty()),
+                    EntryKind::ClipboardImage => Some(entry.value.clone()),
+                    _ => None,
+                };
+                let confirming = self
+                    .launcher
+                    .pending_action
+                    .map(|kind| kind == entry.kind)
+                    .unwrap_or(false);
+                let generic = if confirming {
+                    "Press Enter again to confirm".to_string()
+                } else {
+                    entry.generic.clone()
+                };
+                let visible = rect.y >= list_y - 1.0 && rect.bottom() <= list_y + list_h + 1.0;
+                if visible {
+                    layout.hits.push(Hit {
+                        rect,
+                        action: Action::LauncherRow(i),
+                    });
+                }
+                rows.push(RowLayout {
+                    rect,
+                    name: entry.name.clone(),
+                    generic,
+                    glyph: entry.glyph.clone(),
+                    icon,
+                    image,
+                    selected: self.launcher.selected == i,
+                    hovered: self.hover_action == Some(Action::LauncherRow(i)),
+                    confirming,
+                    emoji: entry.kind == EntryKind::Emoji,
+                });
+            }
+        }
+        let total = self.launcher.result_count();
+        let visible_rows = self.launcher_visible_rows();
+        let scroll_thumb = if active && total > visible_rows {
+            let ratio = visible_rows as f32 / total as f32;
+            let track_h = list_h;
+            let thumb_h = (track_h * ratio).max(24.0);
+            let max_scroll = (total - visible_rows) as f32;
+            let frac = if max_scroll > 0.0 {
+                (self.launcher.scroll / max_scroll).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            Some(Rect::new(
+                list.right() - 3.0,
+                list_y + frac * (track_h - thumb_h),
+                3.0,
+                thumb_h,
+            ))
+        } else {
+            None
+        };
+        let clipboard_empty = mode == Mode::Clipboard && self.launcher.results.is_empty();
+        let empty_hint = if active
+            && self.launcher.show_list()
+            && (clipboard_empty || !self.launcher.query.is_empty())
+            && self.launcher.results.is_empty()
+        {
+            let text = if mode == Mode::Emoji {
+                "No emoji found".to_string()
+            } else if mode == Mode::Clipboard {
+                if self.launcher.query.trim().is_empty() {
+                    "Clipboard is empty".to_string()
+                } else {
+                    "No clipboard matches".to_string()
+                }
+            } else if self.launcher.builtin_mode() {
+                "No match. Try calc, emoji, clipboard, shutdown or reboot".to_string()
+            } else {
+                "Press Enter to search the web".to_string()
+            };
+            Some((text, Rect::new(x, list_y, w, 28.0)))
+        } else {
+            None
+        };
+        let splash = self.launcher.splash.as_ref().map(|s| {
+            let h = layout.height_anim.max(1.0);
+            let size = (h * 0.42).round().clamp(64.0, 160.0);
+            let progress = (s.started.elapsed().as_secs_f32() / 0.24).clamp(0.0, 1.0);
+            let ease = m3_standard(progress);
+            let target = (
+                layout.pill.x + layout.bar.w / 2.0,
+                layout.pill.y + layout.height_anim / 2.0,
+            );
+            let x = s.origin.0 + (target.0 - s.origin.0) * ease - size * ease / 2.0;
+            let y = s.origin.1 + (target.1 - s.origin.1) * ease - size * ease / 2.0;
+            (
+                Rect::new(x, y, size * ease, size * ease),
+                s.glyph.clone(),
+                if s.icon.is_empty() { None } else { Some(s.icon.clone()) },
+            )
+        });
+        if active {
+            layout.hits.push(Hit {
+                rect: Rect::new(field.x, field.y, field.w, field.h),
+                action: Action::LauncherInput,
+            });
+        }
+        layout.launcher = Some(LauncherLayout {
+            search_rect: field,
+            query_origin_x,
+            query_top,
+            query_clip,
+            selection_range,
+            caret,
+            placeholder: mode.placeholder().to_string(),
+            query,
+            glyph,
+            calc,
+            list_rect: list,
+            rows,
+            scroll_thumb,
+            empty_hint,
+            splash,
+        });
+    }
+
+    fn layout_tray_menu(&mut self, layout: &mut Layout) {
+        let visible = self.surface == Surface::Tray || self.closing == Some(Surface::Tray);
+        if !visible {
+            return;
+        }
+        if self.tray_menu.is_empty() {
+            return;
+        }
+        let x = layout.pill.x + INSET;
+        let w = layout.bar.w - 2.0 * INSET;
+        let start_y = layout.pill.y + self.bar_height();
+        let mut y = start_y;
+        let mut rows = Vec::new();
+        let mut last_bottom = start_y;
+        for (i, entry) in self.tray_menu.iter().enumerate() {
+            let h = if entry.separator { 9.0 } else { TRAY_ITEM_HEIGHT };
+            let rect = Rect::new(x, y, w, h);
+            if !entry.separator && entry.enabled {
+                layout.hits.push(Hit {
+                    rect,
+                    action: Action::TrayMenuRow(i),
+                });
+            }
+            rows.push(MenuRowLayout {
+                rect,
+                label: entry.label.clone(),
+                enabled: entry.enabled,
+                separator: entry.separator,
+                checked: entry.checked,
+                partial: entry.partial,
+                icon: if entry.icon.is_empty() {
+                    None
+                } else {
+                    Some(entry.icon.clone())
+                },
+                hovered: self.menu_hover_row == Some(i),
+            });
+            last_bottom = y + h;
+            y += h + 4.0;
+        }
+        layout.tray_menu = Some(TrayMenuLayout {
+            rect: Rect::new(x, start_y, w, (last_bottom - start_y).max(0.0)),
+            rows,
+        });
+    }
+
+    fn layout_osd(&mut self, layout: &mut Layout, now: Instant) {
+        let Some((text, _, _)) = &self.osd else {
+            return;
+        };
+        let reveal = self.anims.osd.value(now);
+        if reveal <= 0.001 {
+            return;
+        }
+        let tw = self.fonts.measure(text, OSD_PX, true);
+        let lh = self.fonts.line_height(OSD_PX, true);
+        let bw = tw + 48.0;
+        let bh = lh + 32.0;
+        let cx = layout.width / 2.0;
+        // The layer surface is only as tall as the configured window; anchor
+        // the snackbar near the bottom of that surface so it stays visible.
+        let cy = (self.cfg.general.window_height as f32 - 12.0 - bh / 2.0)
+            .max(bh / 2.0 + 4.0);
+        layout.osd = Some((
+            Rect::new(cx - bw / 2.0, cy - bh / 2.0, bw, bh),
+            text.clone(),
+            reveal,
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // Input
+
+    pub fn pointer_enter(&mut self, x: f32, y: f32) {
+        if std::env::var_os("HALO_DEBUG").is_some() {
+            eprintln!("halo: pointer enter {x:.1},{y:.1}");
+        }
+        self.pointer = (x, y);
+        self.hovered = true;
+        self.preview = false;
+        self.menu_close_at = None;
+        self.dirty = true;
+    }
+
+    pub fn pointer_leave(&mut self, now: Instant) {
+        if std::env::var_os("HALO_DEBUG").is_some() {
+            eprintln!("halo: pointer leave");
+        }
+        self.clear_hover(now);
+    }
+
+    fn pointer_in_pill(&self, now: Instant) -> bool {
+        // Follow the exact fractional pill geometry with a 1px tolerance so a
+        // cursor resting on the edge cannot flicker hover on and off while the
+        // pill is still animating to its target size.
+        let w = self.anims.width.value(now).max(1.0);
+        let h = self.anims.height.value(now).max(1.0);
+        let x = (self.cfg.general.window_width as f32 - w) / 2.0;
+        let y = self.top_margin();
+        let (px, py) = self.pointer;
+        px >= x - 1.0 && px <= x + w + 1.0 && py >= y - 1.0 && py <= y + h + 1.0
+    }
+
+    fn clear_hover(&mut self, now: Instant) {
+        self.hovered = false;
+        self.hover_action = None;
+        self.menu_hover_row = None;
+        self.tray_menu_hovered = false;
+        if self.surface == Surface::Tray {
+            self.menu_close_at = Some(now + Duration::from_millis(120));
+        }
+        self.dirty = true;
+    }
+
+    pub fn pointer_motion(&mut self, x: f32, y: f32, now: Instant) {
+        self.pointer = (x, y);
+        let layout = self.layout(now);
+        let action = layout.hit(x, y);
+        self.hover_action = action;
+        match self.drag {
+            Drag::Volume => {
+                if let Some(vol) = &layout.volume {
+                    let frac = ((x - vol.track.x) / vol.track.w).clamp(0.0, 1.0);
+                    self.drag_value = frac;
+                    self.volume_apply_local(frac, now);
+                }
+            }
+            Drag::Seek => {
+                if let Some(media) = &layout.media {
+                    let frac = ((x - media.track.x) / media.track.w).clamp(0.0, 1.0);
+                    self.drag_value = frac;
+                }
+            }
+            Drag::TextSelect => {
+                if let Some(l) = &layout.launcher {
+                    let pos = self.launcher_index_at(x, l);
+                    self.launcher.drag_cursor(pos);
+                }
+            }
+            Drag::None => {}
+        }
+        if self.surface == Surface::Launcher {
+            if let Some(Action::LauncherRow(i)) = action {
+                self.launcher.selected = i;
+            }
+        }
+        if self.surface == Surface::Tray {
+            self.menu_hover_row = match action {
+                Some(Action::TrayMenuRow(i)) => Some(i),
+                _ => None,
+            };
+            if let Some(menu) = &layout.tray_menu {
+                self.tray_menu_hovered = menu.rect.contains(x, y);
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn pointer_button(&mut self, x: f32, y: f32, button: u32, now: Instant) {
+        self.pointer = (x, y);
+        let layout = self.layout(now);
+        let action = layout.hit(x, y);
+        if button == 0x110 {
+            // BTN_LEFT
+            match action {
+                Some(Action::Bar) => {}
+                Some(Action::LauncherInput) => {
+                    if let Some(l) = &layout.launcher {
+                        let pos = self.launcher_index_at(x, l);
+                        let extend = self.modifiers.shift;
+                        self.launcher.click_cursor(pos, extend);
+                        self.drag = Drag::TextSelect;
+                        self.reset_caret(now);
+                    }
+                }
+                Some(Action::Workspace(id)) => {
+                    hyprland::focus_workspace(id);
+                }
+                Some(Action::TrayIcon(i)) => {
+                    if let Some(item) = self.tray_items.get(i).cloned() {
+                        let ax = self.pointer.0 as i32;
+                        let ay = self.pointer.1 as i32;
+                        tray::activate(&item, ax, ay);
+                    }
+                }
+                Some(Action::Thumb) => {
+                    if self.media().active {
+                        self.open_surface(Surface::Media);
+                    }
+                }
+                Some(Action::NotificationClose(id)) => {
+                    if let Some(n) = self.notif.clone() {
+                        n.dismiss(id);
+                    }
+                }
+                Some(Action::NotificationAttachment(id)) => {
+                    if let Some(n) = self.notifications.iter().find(|n| n.id == id) {
+                        let target = n.open_target.clone().or_else(|| match &n.attachment {
+                            Some(ImageRef::Path(path)) => Some(path.clone()),
+                            _ => None,
+                        });
+                        if let Some(target) = target.filter(|t| !t.is_empty() && !t.starts_with('-')) {
+                            let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+                        }
+                    }
+                }
+                Some(Action::NotificationBody(_)) => {}
+                Some(Action::VolumeMute) => {
+                    self.volume_toggle_mute_local(now);
+                }
+                Some(Action::VolumeTrack) => {
+                    if let Some(vol) = &layout.volume {
+                        self.drag = Drag::Volume;
+                        let frac = ((x - vol.track.x) / vol.track.w).clamp(0.0, 1.0);
+                        self.drag_value = frac;
+                        self.volume_apply_local(frac, now);
+                    }
+                }
+                Some(Action::MediaPrevious) => self.media_previous(),
+                Some(Action::MediaPlay) => self.media_toggle(now),
+                Some(Action::MediaNext) => self.media_next(),
+                Some(Action::MediaClose) => self.close_surface(now),
+                Some(Action::MediaSeek) => {
+                    if let Some(media) = &layout.media {
+                        self.drag = Drag::Seek;
+                        let frac = ((x - media.track.x) / media.track.w).clamp(0.0, 1.0);
+                        self.drag_value = frac;
+                    }
+                }
+                Some(Action::LauncherRow(i)) => {
+                    self.launcher.selected = i;
+                    self.launcher_activate(now);
+                }
+                Some(Action::TrayMenuRow(i)) => {
+                    if let Some(entry) = self.tray_menu.get(i) {
+                        let id = entry.id;
+                        let service = self.tray_menu_service.clone();
+                        let path = self.tray_menu_path.clone();
+                        if !service.is_empty() {
+                            tray::menu_event(&service, &path, id);
+                        }
+                    }
+                    self.close_surface(now);
+                }
+                None => {
+                    if self.surface != Surface::None {
+                        // Clicking inside the pill body but outside controls does
+                        // nothing; clicking outside is impossible because the input
+                        // region is clipped to the pill.
+                    }
+                }
+            }
+            if action == Some(Action::Bar) {
+                if self.surface == Surface::None {
+                    self.open_surface(Surface::Notifications);
+                } else {
+                    self.close_surface(now);
+                }
+            }
+        } else if button == 0x111 {
+            // BTN_RIGHT
+            match action {
+                Some(Action::TrayIcon(i)) => self.toggle_tray_menu(i, now),
+                // Right click never closes the island; surfaces close through
+                // their close controls, Escape, or another explicit action.
+                _ => {}
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn pointer_release(&mut self, now: Instant) {
+        match self.drag {
+            Drag::Volume => {
+                self.drag = Drag::None;
+                let from = self.drag_value.clamp(0.0, 1.0);
+                let target = if self.volume.muted {
+                    0.0
+                } else {
+                    self.volume.volume
+                };
+                // The slider followed the pointer directly while dragging;
+                // continue from there instead of the pre-drag tween value.
+                self.anims.volume.jump(from);
+                if (target - from).abs() > 0.001 {
+                    self.anims.volume.set(target, self.motion(120.0), now);
+                }
+            }
+            Drag::Seek => {
+                let mv = self.media();
+                let frac = self.drag_value.clamp(0.0, 1.0);
+                let target = frac as f64 * mv.length;
+                if mv.mpd {
+                    self.mpd.position = target;
+                    self.seek_hold = Some(SeekHold {
+                        mpd: true,
+                        target,
+                        issued: now,
+                        until: now + Duration::from_millis(1500),
+                    });
+                    media::mpd_seek(frac as f64, mv.length);
+                } else {
+                    self.mpris.position = target;
+                    self.seek_hold = Some(SeekHold {
+                        mpd: false,
+                        target,
+                        issued: now,
+                        until: now + Duration::from_millis(1500),
+                    });
+                    media::mpris_seek(
+                        &self.mpris.bus_name,
+                        &self.mpris.track_id,
+                        frac as f64,
+                        mv.length,
+                    );
+                }
+                self.drag = Drag::None;
+                self.anims.media_progress.jump(frac);
+            }
+            Drag::TextSelect => {
+                self.drag = Drag::None;
+                self.launcher.finish_selection();
+            }
+            Drag::None => {}
+        }
+        self.dirty = true;
+    }
+
+    pub fn pointer_axis(&mut self, x: f32, y: f32, delta: f32, now: Instant) {
+        let layout = self.layout(now);
+        match layout.hit(x, y) {
+            Some(Action::Thumb) | Some(Action::MediaSeek) if self.media().active => {
+                let mv = self.media();
+                // MPD exposes a writable volume; MPRIS players generally keep
+                // that under their own audio stack, so only MPD is adjusted.
+                if mv.mpd {
+                    let step = if delta > 0.0 { 5 } else { -5 };
+                    let next = (self.mpd.volume + step).clamp(0, 100);
+                    self.mpd.volume = next;
+                    media::mpd_set_volume(next);
+                    self.show_osd(format!("{next:>3}%"), now);
+                }
+            }
+            Some(Action::VolumeTrack) => {
+                let step = if delta > 0.0 { 0.05 } else { -0.05 };
+                let current = if self.volume.muted {
+                    0.0
+                } else {
+                    self.anims.volume.value(now)
+                };
+                let next = (current + step).clamp(0.0, 1.0);
+                self.volume_apply_local(next, now);
+            }
+            Some(Action::LauncherRow(_)) | Some(Action::LauncherInput) => {
+                let visible = self.launcher_visible_rows();
+                let rows = if delta > 0.0 { -1.0 } else { 1.0 };
+                self.launcher.scroll_rows(rows, visible);
+            }
+            _ => {
+                if self.surface == Surface::Notifications && !self.notif_compact() {
+                    self.notif_scroll = (self.notif_scroll
+                        - if delta > 0.0 { 40.0 } else { -40.0 })
+                        .clamp(0.0, (self.full_list_height() - PINNED_LIST_HEIGHT).max(0.0));
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn set_modifiers(&mut self, modifiers: Modifiers) {
+        self.modifiers = modifiers;
+    }
+
+    fn reset_caret(&mut self, now: Instant) {
+        self.caret_visible = true;
+        self.caret_next = now + Duration::from_millis(530);
+    }
+
+    fn launcher_index_at(&mut self, x: f32, l: &LauncherLayout) -> usize {
+        let query = l.query.clone();
+        let rel = x - l.query_origin_x;
+        let mut best = 0usize;
+        let mut best_dist = f32::MAX;
+        for (idx, _) in query
+            .char_indices()
+            .chain(std::iter::once((query.len(), '\0')))
+        {
+            let w = self.fonts.measure(&query[..idx], SEARCH_TEXT_PX, true);
+            let d = (w - rel).abs();
+            if d < best_dist {
+                best_dist = d;
+                best = idx;
+            }
+        }
+        best
+    }
+
+    fn request_clipboard_paste(&self) {
+        use std::io::Read;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            const MAX_PASTE_BYTES: usize = 1024 * 1024;
+            let Ok(mut child) = std::process::Command::new("wl-paste")
+                .arg("--no-newline")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            else {
+                return;
+            };
+            let mut data = Vec::new();
+            let ok = child
+                .stdout
+                .take()
+                .map(|out| {
+                    out.take(MAX_PASTE_BYTES as u64 + 1)
+                        .read_to_end(&mut data)
+                        .is_ok()
+                })
+                .unwrap_or(false);
+            if !ok || data.len() > MAX_PASTE_BYTES {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            if child.wait().map(|s| s.success()).unwrap_or(false) {
+                let mut text = String::from_utf8_lossy(&data).into_owned();
+                text.retain(|c| !c.is_control());
+                if !text.is_empty() {
+                    let _ = tx.send(AppEvent::Paste(text));
+                }
+            }
+        });
+    }
+
+    pub fn key_press(&mut self, keysym: Keysym, utf8: Option<&str>, now: Instant) {
+        if keysym == Keysym::Escape {
+            if self.surface != Surface::None {
+                self.close_surface(now);
+            }
+            return;
+        }
+        if self.surface != Surface::Launcher {
+            return;
+        }
+        let ctrl = self.modifiers.ctrl;
+        let shift = self.modifiers.shift;
+        let alt = self.modifiers.alt || self.modifiers.logo;
+        match keysym {
+            Keysym::BackSpace if ctrl => self.launcher.word_backspace(),
+            Keysym::BackSpace => {
+                if self.launcher.mode != Mode::Normal
+                    && self.launcher.cursor == 0
+                    && self.launcher.selection().is_none()
+                {
+                    self.launcher.leave_mode();
+                } else {
+                    self.launcher.backspace();
+                }
+            }
+            Keysym::Delete if ctrl => self.launcher.word_delete(),
+            Keysym::Delete => self.launcher.delete_forward(),
+            Keysym::Left if ctrl => self.launcher.move_word(-1, shift),
+            Keysym::Right if ctrl => self.launcher.move_word(1, shift),
+            Keysym::Left => self.launcher.move_cursor(-1, shift),
+            Keysym::Right => self.launcher.move_cursor(1, shift),
+            Keysym::Home => self.launcher.move_home(shift),
+            Keysym::End => self.launcher.move_end(shift),
+            Keysym::Up => self.launcher.move_selection(-1, self.launcher_visible_rows()),
+            Keysym::Down => self.launcher.move_selection(1, self.launcher_visible_rows()),
+            Keysym::Return | Keysym::KP_Enter => self.launcher_activate(now),
+            Keysym::Tab => {
+                if let Some(entry) = self.launcher.selected_entry().cloned() {
+                    if entry.enter.is_some() {
+                        self.launcher.activate_entry(&entry, &self.cfg);
+                    }
+                }
+            }
+            Keysym::a | Keysym::A if ctrl => self.launcher.select_all(),
+            Keysym::c | Keysym::C if ctrl => {
+                if let Some(text) = self.launcher.selected_text() {
+                    crate::launcher::copy_text(&text);
+                }
+            }
+            Keysym::x | Keysym::X if ctrl => {
+                if let Some(text) = self.launcher.selected_text() {
+                    crate::launcher::copy_text(&text);
+                    self.launcher.delete_selection();
+                }
+            }
+            Keysym::v | Keysym::V if ctrl => self.request_clipboard_paste(),
+            Keysym::u | Keysym::U if ctrl => self.launcher.delete_to_start(),
+            Keysym::k | Keysym::K if ctrl => self.launcher.delete_to_end(),
+            _ => {
+                if !ctrl && !alt {
+                    if let Some(text) = utf8 {
+                        if !text.is_empty() && !text.chars().any(|c| c.is_control()) {
+                            self.launcher.insert_text(text);
+                        }
+                    }
+                }
+            }
+        }
+        self.reset_caret(now);
+        self.dirty = true;
+    }
+
+    fn launcher_activate(&mut self, now: Instant) {
+        if self.launcher.mode == Mode::Calc {
+            self.launcher.activate_selected(&self.cfg);
+            self.close_surface(now);
+            return;
+        }
+        let Some(entry) = self.launcher.selected_entry().cloned() else {
+            self.launcher.activate_selected(&self.cfg);
+            self.close_surface(now);
+            return;
+        };
+        let before_pending = self.launcher.pending_action;
+        let mut origin = None;
+        let layout = self.layout(now);
+        if let Some(launcher) = &layout.launcher {
+            if let Some(row) = launcher.rows.get(self.launcher.selected) {
+                origin = Some((
+                    row.rect.x + 12.0 + 14.0,
+                    row.rect.y + ITEM_HEIGHT / 2.0,
+                ));
+            }
+        }
+        self.launcher.activate_entry(&entry, &self.cfg);
+        if let (Some(splash), Some(origin)) = (self.launcher.splash.as_mut(), origin) {
+            splash.origin = origin;
+        }
+        let close = match entry.kind {
+            EntryKind::MenuCalc | EntryKind::MenuEmoji | EntryKind::MenuClipboard | EntryKind::App => false,
+            EntryKind::Calc | EntryKind::Emoji | EntryKind::Clipboard | EntryKind::ClipboardImage => true,
+            EntryKind::Shutdown | EntryKind::Reboot => before_pending != Some(entry.kind),
+        };
+        if close && self.launcher.splash.is_none() {
+            self.close_surface(now);
+        }
+        self.dirty = true;
+    }
+
+    fn volume_apply_local(&mut self, value: f32, now: Instant) {
+        if !value.is_finite() {
+            return;
+        }
+        let value = value.clamp(0.0, 1.0);
+        self.volume.volume = value;
+        let expected = self.volume;
+        self.volume_pending = Some(VolumePending {
+            expected,
+            until: now + Duration::from_millis(600),
+        });
+        if self.drag != Drag::Volume {
+            self.anims.volume.set(
+                if self.volume.muted { 0.0 } else { value },
+                self.motion(120.0),
+                now,
+            );
+        }
+        self.dirty = true;
+        volume::set_volume(value);
+    }
+
+    fn volume_toggle_mute_local(&mut self, now: Instant) {
+        self.volume.muted = !self.volume.muted;
+        let expected = self.volume;
+        self.volume_pending = Some(VolumePending {
+            expected,
+            until: now + Duration::from_millis(600),
+        });
+        self.anims.volume.set(
+            if self.volume.muted { 0.0 } else { self.volume.volume },
+            self.motion(120.0),
+            now,
+        );
+        self.dirty = true;
+        volume::toggle_mute();
+    }
+
+    fn media_fraction(&self) -> f32 {
+        if self.drag == Drag::Seek {
+            return self.drag_value.clamp(0.0, 1.0);
+        }
+        let mv = self.media();
+        if mv.length.is_finite() && mv.length > 0.0 && mv.position.is_finite() {
+            ((mv.position / mv.length).clamp(0.0, 1.0)) as f32
+        } else {
+            0.0
+        }
+    }
+
+    /// Glide small progress ticks over 220 ms like QML's shownProgress;
+    /// snap on drag, track changes and large jumps.
+    fn update_media_progress(&mut self, now: Instant, same_track: bool) -> bool {
+        if self.surface != Surface::Media {
+            return false;
+        }
+        let target = self.media_fraction();
+        if self.drag != Drag::None || !same_track {
+            let changed = (target - self.anims.media_progress.to).abs() > 0.00005;
+            self.anims.media_progress.jump(target);
+            changed
+        } else {
+            let delta = target - self.anims.media_progress.to;
+            if delta.abs() < 0.00005 {
+                false
+            } else if delta.abs() < 0.02 {
+                self.anims.media_progress
+                    .set_linear(target, self.motion(220.0), now);
+                true
+            } else {
+                self.anims.media_progress.jump(target);
+                true
+            }
+        }
+    }
+
+    pub fn media_toggle(&mut self, now: Instant) {
+        let mv = self.media();
+        if mv.mpd {
+            media::mpd_toggle(&self.mpd);
+            let playing = !self.mpd.playing;
+            self.mpd.playing = playing;
+            if playing {
+                self.mpd.stopped = false;
+            }
+            self.play_hold = Some(PlayHold {
+                mpd: true,
+                playing,
+                until: now + Duration::from_millis(1400),
+            });
+            self.dirty = true;
+        } else if !self.mpris.bus_name.is_empty() {
+            media::mpris_play_pause(&self.mpris.bus_name);
+            let playing = !self.mpris.playing;
+            self.mpris.playing = playing;
+            self.play_hold = Some(PlayHold {
+                mpd: false,
+                playing,
+                until: now + Duration::from_millis(1400),
+            });
+            self.dirty = true;
+        }
+    }
+
+    pub fn media_next(&mut self) {
+        let mv = self.media();
+        if mv.mpd {
+            media::mpd_next();
+        } else if !self.mpris.bus_name.is_empty() {
+            media::mpris_next(&self.mpris.bus_name);
+        }
+    }
+
+    pub fn media_previous(&mut self) {
+        let mv = self.media();
+        if mv.mpd {
+            media::mpd_previous();
+        } else if !self.mpris.bus_name.is_empty() {
+            media::mpris_previous(&self.mpris.bus_name);
+        }
+    }
+
+    fn refresh_art_ratio(&mut self) {
+        let art = self.media().art_url;
+        if art == self.art_path {
+            return;
+        }
+        let old = self.art_path.strip_prefix("file://").unwrap_or(&self.art_path).to_string();
+        if !old.is_empty() && old != art {
+            self.images.drop_path_above(&old, 0);
+        }
+        self.art_path = art.clone();
+        self.art_ratio = 1.0;
+        if art.is_empty() {
+            return;
+        }
+        let path = art.strip_prefix("file://").unwrap_or(&art);
+        if !path.starts_with("http") {
+            if let Some((w, h)) = crate::images::file_image_dimensions(std::path::Path::new(path)) {
+                self.art_ratio = w as f32 / h as f32;
+            }
+        }
+    }
+}
+
+pub fn format_time(seconds: f64) -> String {
+    let total = seconds.max(0.0).floor() as i64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m3_easing_endpoints_and_monotonic() {
+        assert!((m3_standard(0.0)).abs() < 1e-4);
+        assert!((m3_standard(1.0) - 1.0).abs() < 1e-4);
+        let mut prev = 0.0;
+        for i in 1..=20 {
+            let v = m3_standard(i as f32 / 20.0);
+            assert!(v + 1e-4 >= prev, "easing went backwards at {i}: {v} < {prev}");
+            assert!((0.0..=1.0).contains(&v));
+            prev = v;
+        }
+    }
+
+    #[test]
+    fn tween_rejects_non_finite() {
+        let now = Instant::now();
+        let mut t = Tween::new(0.0);
+        t.set(f32::NAN, 100.0, now);
+        t.set(f32::INFINITY, 100.0, now);
+        t.jump(f32::NAN);
+        assert_eq!(t.value(now + Duration::from_millis(50)), 0.0);
+        t.set(10.0, 100.0, now);
+        assert!(t.value(now + Duration::from_millis(50)) > 0.0);
+    }
+
+    #[test]
+    fn m3_shape_scale() {
+        assert_eq!(RADIUS, 28.0);
+        assert_eq!(CARD_RADIUS, 12.0);
+        assert_eq!(ART_RADIUS, 12.0);
+        assert_eq!(SEARCH_FIELD_HEIGHT, 44.0);
+        assert_eq!(TRAY_CARD, 28.0);
+        assert_eq!(TRAY_ICON, 20.0);
+        assert_eq!(TRAY_OVERLAP, 6.0);
+        assert_eq!(ITEM_HEIGHT, 52.0);
+        assert_eq!(VOLUME_HEIGHT, 36.0);
+        assert_eq!(WS_WIDTH_IDLE, WS_HEIGHT);
+        assert!(WS_WIDTH_ACTIVE > WS_WIDTH_IDLE);
+    }
+}

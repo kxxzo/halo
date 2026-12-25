@@ -1,0 +1,215 @@
+mod config;
+mod gl;
+mod hyprland;
+mod images;
+mod ipc;
+mod launcher;
+mod media;
+mod notifications;
+mod render;
+mod state;
+mod text;
+mod theme;
+mod tray;
+mod volume;
+mod wayland;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use notifications::Notification;
+use media::{MpdState, MprisState};
+use hyprland::HyprEvent;
+use tray::TrayEvent;
+use volume::VolumeState;
+
+pub enum AppEvent {
+    Notification(Notification),
+    NotificationRemoved(u32),
+    Mpd(MpdState),
+    Mpris(MprisState),
+    Volume(VolumeState),
+    Hypr(HyprEvent),
+    Tray(TrayEvent),
+    Theme,
+    Ipc(String),
+    Paste(String),
+    Clipboard(Vec<u8>),
+    Tick,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() && args[0] != "--daemon" {
+        let command = args.join(" ");
+        if let Err(err) = ipc::send(&command) {
+            eprintln!("halo: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // Many background service threads are spawned; a single glibc arena avoids
+    // reserving per-thread heap arenas and trims freed startup buffers.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+    }
+    if let Err(err) = wayland::run() {
+        eprintln!("halo: {err}");
+        std::process::exit(1);
+    }
+}
+
+pub fn start_theme_watch(tx: calloop::channel::Sender<AppEvent>) {
+    use notify::{RecursiveMode, Watcher};
+    let dir = config::home().join(".cache/iris");
+    let (ntx, nrx) = std::sync::mpsc::channel();
+    let mut watcher = match notify::recommended_watcher(move |event| {
+        let _ = ntx.send(event);
+    }) {
+        Ok(watcher) => watcher,
+        Err(err) => {
+            notifications::log(&format!("theme watcher unavailable: {err}"));
+            return;
+        }
+    };
+    if let Err(err) = watcher.watch(&dir, RecursiveMode::NonRecursive) {
+        notifications::log(&format!("theme watch {}: {err}", dir.display()));
+        return;
+    }
+    std::thread::Builder::new()
+        .name("theme-watch".into())
+        .spawn(move || {
+            let _keep = watcher;
+            while let Ok(Ok(event)) = nrx.recv() {
+                // Ignore access/close events: reading the palette would
+                // otherwise re-trigger the watcher in a tight reload loop.
+                let changed = event.kind.is_modify()
+                    || event.kind.is_create()
+                    || event.kind.is_remove();
+                let hit = changed
+                    && event
+                        .paths
+                        .iter()
+                        .any(|path| path.file_name().and_then(|n| n.to_str()) == Some("colors.json"));
+                if hit {
+                    // Coalesce bursts of write events.
+                    std::thread::sleep(Duration::from_millis(60));
+                    while nrx.try_recv().is_ok() {}
+                    if tx.send(AppEvent::Theme).is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
+fn decode_base64(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for &byte in input {
+        let value = match byte {
+            b'A'..=b'Z' => (byte - b'A') as u32,
+            b'a'..=b'z' => (byte - b'a') as u32 + 26,
+            b'0'..=b'9' => (byte - b'0') as u32 + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        acc = (acc << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
+pub fn start_clipboard_watch(tx: calloop::channel::Sender<AppEvent>) {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let lock = config::runtime_dir().join("halo-clip.lock");
+    let lock = lock.to_string_lossy().into_owned();
+    let mut command = Command::new("wl-paste");
+    command.args([
+            "--watch",
+            "sh",
+            "-c",
+            "exec 9>\"$1\"; flock 9; printf '\\0'; base64 -w0; printf '\\0'",
+            "sh",
+            &lock,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+    let child = command.spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(_) => return,
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        return;
+    };
+    std::thread::Builder::new()
+        .name("clipboard-watch".into())
+        .spawn(move || {
+            let mut chunk = [0u8; 4096];
+            let mut current: Vec<u8> = Vec::new();
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        for &byte in &chunk[..n] {
+                            if byte == 0 {
+                                while current.last() == Some(&0) {
+                                    current.pop();
+                                }
+                                if !current.is_empty() {
+                                    let encoded = std::mem::take(&mut current);
+                                    let data = decode_base64(&encoded);
+                                    if !data.is_empty()
+                                        && tx.send(AppEvent::Clipboard(data)).is_err()
+                                    {
+                                        let _ = child.kill();
+                                        let _ = child.wait();
+                                        return;
+                                    }
+                                }
+                            } else if current.len() < 48 * 1024 * 1024 {
+                                current.push(byte);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        })
+        .ok();
+}
+
+pub fn start_services(
+    tx: calloop::channel::Sender<AppEvent>,
+    cfg: &config::Config,
+) -> Arc<notifications::NotifShared> {
+    let notif = notifications::start(tx.clone(), cfg.notifications.history_limit);
+    hyprland::start(tx.clone());
+    media::mpd_start(tx.clone());
+    media::mpris_start(tx.clone());
+    volume::start(tx.clone());
+    tray::start(tx.clone());
+    start_theme_watch(tx.clone());
+    start_clipboard_watch(tx.clone());
+    notif
+}
