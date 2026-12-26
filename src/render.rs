@@ -593,7 +593,7 @@ impl<'a> Painter<'a> {
                     mix(base.b, theme.primary.b),
                     255,
                 );
-                let opacity = (0.34 + 0.66 * t) * focus;
+                let opacity = (0.58 + 0.42 * t) * focus;
                 self.fill_rect(*rect, rect.h / 2.0, color.scale_alpha(opacity));
             }
         }
@@ -619,7 +619,7 @@ impl<'a> Painter<'a> {
             }
         }
         let (x, top, time) = &layout.time;
-        self.text(time, *x, *top, CLOCK_PX, theme.on_surface, true);
+        self.text(time, *x, *top, CLOCK_PX, theme.primary, true);
 
         for (i, (rect, _)) in layout.tray.iter().enumerate() {
             let hovered = self.hover_action == Some(Action::TrayIcon(i));
@@ -954,7 +954,7 @@ impl<'a> Painter<'a> {
             media.elapsed_rect.x,
             time_top,
             MEDIA_TIME_PX,
-            theme.on_surface_variant.scale_alpha(alpha),
+            theme.primary.scale_alpha(alpha),
             true,
         );
         self.text_right(
@@ -1260,10 +1260,8 @@ impl<'a> Painter<'a> {
             }
         }
         if !drew {
-            let color = if row.confirming {
+            let color = if row.confirming || row.selected {
                 theme.primary
-            } else if row.selected {
-                theme.on_secondary_container
             } else {
                 theme.on_surface
             }
@@ -1305,7 +1303,7 @@ impl<'a> Painter<'a> {
             text_w,
             16.0,
             if row.selected {
-                theme.on_secondary_container
+                theme.primary
             } else {
                 theme.on_surface
             }
@@ -1316,8 +1314,6 @@ impl<'a> Painter<'a> {
         if !row.generic.is_empty() {
             let color = if row.confirming {
                 theme.primary
-            } else if row.selected {
-                theme.on_secondary_container
             } else {
                 theme.on_surface_variant
             };
@@ -1372,31 +1368,46 @@ impl<'a> Painter<'a> {
                 );
                 self.fill_rect(r, 8.0, theme.hover().scale_alpha(alpha));
             }
+            let indent = row.depth as f32 * 12.0;
             let lead = Rect::new(
-                row.rect.x + 10.0,
+                row.rect.x + 10.0 + indent,
                 row.rect.y + (row.rect.h - 16.0) / 2.0,
                 16.0,
                 16.0,
             );
-            if row.checked {
+            let state_alpha = alpha * if row.enabled { 1.0 } else { 0.38 };
+            if row.checkable {
+                // Checkbox / radio control: unchecked outline, checked or
+                // partial primary glyph. Respect the app's toggle-type.
+                let (glyph, color) = if row.radio {
+                    (
+                        if row.checked { "\u{f192}" } else { "\u{f10c}" },
+                        if row.checked { theme.primary } else { theme.on_surface_variant },
+                    )
+                } else if row.partial {
+                    ("\u{f147}", theme.primary)
+                } else if row.checked {
+                    ("\u{f14a}", theme.primary)
+                } else {
+                    ("\u{f096}", theme.on_surface_variant)
+                };
                 self.glyph(
-                    if row.partial { "–" } else { "✓" },
+                    glyph,
                     lead.x + lead.w / 2.0,
                     lead.y + lead.h / 2.0,
-                    13.0,
-                    theme.primary.scale_alpha(alpha),
-                    true,
+                    14.0,
+                    color.scale_alpha(state_alpha),
+                    false,
                 );
             } else if let Some(icon) = &row.icon {
-                self.icon(
-                    icon,
-                    lead,
-                    16,
-                    alpha * if row.enabled { 1.0 } else { 0.38 },
-                );
+                self.icon(icon, lead, 16, state_alpha);
             }
+            // Missing icons still leave the label on the same indented grid;
+            // never invent an icon or separator for the owning app.
             let text_x = lead.right() + 8.0;
-            let text_w = (row.rect.right() - 10.0 - text_x).max(10.0);
+            let chevron_x = row.rect.right() - 12.0;
+            let text_right = row.rect.right() - 10.0 - if row.submenu { 20.0 } else { 0.0 };
+            let text_w = (text_right - text_x).max(10.0);
             self.text_clipped(
                 &row.label,
                 text_x,
@@ -1411,6 +1422,16 @@ impl<'a> Painter<'a> {
                 .scale_alpha(alpha),
                 true,
             );
+            if row.submenu {
+                self.glyph(
+                    "\u{f105}",
+                    chevron_x,
+                    row.rect.y + row.rect.h / 2.0,
+                    13.0,
+                    theme.on_surface_variant.scale_alpha(state_alpha),
+                    true,
+                );
+            }
         }
         self.set_clip(saved);
     }

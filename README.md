@@ -34,7 +34,10 @@ cover panel geometry (`window_width`, `window_height`, `top_margin`,
 `transparency`; transparency is 0.0 opaque to 1.0 fully transparent and only
 takes effect while `blur` is enabled), fonts, terminal and web-search command,
 launcher width/list size/history, and notification width/history/preview
-duration. See the generated file for every option.
+duration. The notification width also sets the shared compact pill width
+(hover, media, notifications and tray; minimum 340) so those surfaces keep a
+stable header; the launcher width is the wide tier for the launcher and tools.
+See the generated file for every option.
 
 Hyprland autostarts the release binary (`modules/autostart.lua`). The layer
 uses the `halo` namespace so the existing blur rule in `modules/skin.lua`

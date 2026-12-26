@@ -37,8 +37,14 @@ pub struct TrayMenuEntry {
     pub label: String,
     pub enabled: bool,
     pub separator: bool,
+    pub checkable: bool,
+    pub radio: bool,
     pub checked: bool,
     pub partial: bool,
+    /// App-provided children-display="submenu"; children stay inline in the
+    /// flattened DBusMenu order, indented by depth.
+    pub submenu: bool,
+    pub depth: u8,
     pub icon: String,
 }
 
@@ -399,14 +405,19 @@ fn flatten_layout(
     let icon = truncate_chars(&prop_str(props, "icon-name").unwrap_or_default(), 256);
     let toggle_type = prop_str(props, "toggle-type").unwrap_or_default();
     let toggle_state = prop_i32(props, "toggle-state", 0);
+    let submenu = prop_str(props, "children-display").as_deref() == Some("submenu");
     if *id != 0 || separator || !label.is_empty() {
         out.push(TrayMenuEntry {
             id: *id,
             label,
             enabled: prop_bool(props, "enabled", true),
             separator,
+            checkable: !toggle_type.is_empty(),
+            radio: toggle_type == "radio",
             checked: !toggle_type.is_empty() && toggle_state == 1,
             partial: toggle_state == 2,
+            submenu,
+            depth: depth.saturating_sub(1).min(8) as u8,
             icon,
         });
     }

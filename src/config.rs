@@ -206,6 +206,7 @@ history_limit = 500
 # How long a notification preview stays visible, in milliseconds.
 preview_ms = 4200
 history_limit = 20
+# Shared compact width for hover, media, notifications and tray (min 340).
 width = 424
 "#;
 

@@ -29,6 +29,9 @@ pub const CARD_RADIUS: f32 = 12.0;
 pub const CLOSE_ZONE: f32 = 34.0;
 pub const VOLUME_HEIGHT: f32 = 36.0;
 pub const BOTTOM_INSET: f32 = 14.0;
+/// Minimum compact-tier width. The configured notification width sets the
+/// shared compact width for hover, media, notifications and tray so the header
+/// never reflows between those surfaces.
 pub const MEDIA_WIDTH: f32 = 340.0;
 pub const TRAY_MENU_WIDTH: f32 = 340.0;
 pub const ITEM_HEIGHT: f32 = 52.0;
@@ -38,7 +41,8 @@ pub const EMPTY_HINT_HEIGHT: f32 = 48.0;
 /// Compact bar thumbnail / tray circle, matching the original shell geometry.
 pub const TRAY_CARD: f32 = 28.0;
 pub const TRAY_ICON: f32 = 20.0;
-pub const TRAY_OVERLAP: f32 = 6.0;
+/// Gap between separate tray cards and the media thumbnail/close slot.
+pub const TRAY_GAP: f32 = 6.0;
 pub const TRAY_INSET: f32 = 8.0;
 pub const WORKSPACE_INSET: f32 = 18.0;
 pub const MEDIA_ART: f32 = 200.0;
@@ -72,6 +76,11 @@ pub const OSD_PX: f32 = 38.0;
 pub const NOTIF_TITLE_PX: f32 = 16.0;
 pub const NOTIF_BODY_PX: f32 = 13.0;
 pub const TRAY_ITEM_HEIGHT: f32 = 32.0;
+/// Gap between the header bar and the tray menu card.
+pub const TRAY_MENU_GAP: f32 = 6.0;
+/// Matching top and bottom padding inside the tray menu card.
+pub const TRAY_MENU_PAD: f32 = 6.0;
+pub const TRAY_MENU_ROW_GAP: f32 = 4.0;
 pub const CARD_PAD: f32 = 12.0;
 pub const NOTIF_ICON: f32 = 18.0;
 pub const MEDIA_SLIDER_H: f32 = 18.0;
@@ -498,8 +507,12 @@ pub struct MenuRowLayout {
     pub label: String,
     pub enabled: bool,
     pub separator: bool,
+    pub checkable: bool,
+    pub radio: bool,
     pub checked: bool,
     pub partial: bool,
+    pub submenu: bool,
+    pub depth: u8,
     pub icon: Option<String>,
     pub hovered: bool,
     pub alpha: f32,
@@ -913,9 +926,16 @@ impl Shell {
     /// collapsing with it on close instead of waiting for the width tween to
     /// finish before the date animation begins.
     fn wide(&self) -> bool {
-        !self.idle()
-            && self.target_width() > MEDIA_WIDTH
-            && self.surface != Surface::Media
+        // Wide is the launcher/tools tier only. Compact surfaces share one
+        // width and never show the date, so their header stays put.
+        self.surface == Surface::Launcher && self.target_width() > MEDIA_WIDTH
+    }
+
+    /// Shared width for the compact tier: hover, media, notifications, tray.
+    fn compact_width(&self) -> f32 {
+        (self.cfg.notifications.width as f32)
+            .max(MEDIA_WIDTH)
+            .max(TRAY_MENU_WIDTH)
     }
 
     fn notifications_visible(&self) -> bool {
@@ -955,7 +975,7 @@ impl Shell {
     }
 
     fn full_list_height(&self) -> f32 {
-        let w = self.target_width_or(self.cfg.notifications.width as f32) - INSET * 2.0;
+        let w = self.target_width_or(self.compact_width()) - INSET * 2.0;
         let mut total = 0.0;
         for (i, n) in self.notifications.iter().enumerate() {
             total += self.card_height(n, w, false);
@@ -969,7 +989,7 @@ impl Shell {
     fn compact_content_height(&self) -> f32 {
         match self.notifications.first() {
             Some(n) => {
-                let w = self.target_width_or(self.cfg.notifications.width as f32) - INSET * 2.0;
+                let w = self.target_width_or(self.compact_width()) - INSET * 2.0;
                 self.card_height(n, w, true)
             }
             None => 0.0,
@@ -1021,7 +1041,7 @@ impl Shell {
     /// fills the panel width; everything else fits the 200 px slot. The box is
     /// top-aligned under the bar so there is never a gap above the artwork.
     fn media_art_size(&self) -> (f32, f32) {
-        let avail = MEDIA_WIDTH - 2.0 * INSET;
+        let avail = self.compact_width() - 2.0 * INSET;
         let mv = self.media();
         let ratio = if self.art_path == mv.art_url {
             self.art_ratio.max(0.05)
@@ -1056,7 +1076,7 @@ impl Shell {
         if n <= 0.0 {
             0.0
         } else {
-            n * TRAY_CARD - (n - 1.0) * TRAY_OVERLAP
+            n * TRAY_CARD + (n - 1.0) * TRAY_GAP
         }
     }
 
@@ -1071,12 +1091,10 @@ impl Shell {
     fn target_width(&self) -> f32 {
         match self.surface {
             Surface::Launcher => self.cfg.launcher.width as f32,
-            Surface::Media => MEDIA_WIDTH,
-            Surface::Notifications => self.cfg.notifications.width as f32,
-            Surface::Tray => self.tray_width(),
+            Surface::Media | Surface::Notifications | Surface::Tray => self.compact_width(),
             Surface::None => {
                 if self.hovered || self.preview {
-                    self.hover_width()
+                    self.compact_width()
                 } else {
                     self.idle_width()
                 }
@@ -1088,12 +1106,10 @@ impl Shell {
         let (time, _) = self.clock_string();
         let clock_w = self.fonts.measure(&time, CLOCK_PX, true);
         let show_thumb = self.show_thumb();
-        let tray_has = !self.tray_items.is_empty();
-        let right_content = if show_thumb {
-            TRAY_CARD + self.tray_row_width() - if tray_has { TRAY_OVERLAP } else { 0.0 }
-        } else {
-            self.tray_row_width()
-        };
+        let tray_w = self.tray_row_width();
+        let slot_w = if show_thumb { TRAY_CARD } else { 0.0 };
+        let slot_gap = if show_thumb && tray_w > 0.0 { TRAY_GAP } else { 0.0 };
+        let right_content = tray_w + slot_gap + slot_w;
         let right_space = TRAY_INSET
             + if right_content > 0.0 {
                 GAP + right_content
@@ -1103,23 +1119,18 @@ impl Shell {
         (clock_w + 2.0 * right_space).round().max(112.0)
     }
 
-    fn hover_width(&self) -> f32 {
-        self.idle_width().max(340.0)
-    }
-
-    fn tray_width(&self) -> f32 {
-        TRAY_MENU_WIDTH
-            .max(self.hover_width())
-            .max(self.tray_anchor)
-    }
-
     fn target_height(&self) -> f32 {
         match self.surface {
             Surface::Launcher => self.launcher_height(),
             Surface::Media => self.media_height(),
             Surface::Notifications => self.pinned_height(),
             Surface::Tray => {
-                self.bar_height() + self.tray_menu_content_height().min(self.tray_menu_max_height()) + BOTTOM_INSET
+                let card = self.tray_menu_content_height().min(self.tray_menu_max_height());
+                if card <= 0.0 {
+                    self.bar_height()
+                } else {
+                    self.bar_height() + TRAY_MENU_GAP + card + BOTTOM_INSET
+                }
             }
             Surface::None => {
                 if self.hovered || self.preview {
@@ -1138,15 +1149,17 @@ impl Shell {
         }
         let separators = self.tray_menu.iter().filter(|e| e.separator).count() as f32;
         let entries = n - separators;
-        entries * TRAY_ITEM_HEIGHT
+        2.0 * TRAY_MENU_PAD
+            + entries * TRAY_ITEM_HEIGHT
             + separators * 9.0
-            + (n - 1.0) * 4.0
+            + (n - 1.0) * TRAY_MENU_ROW_GAP
     }
 
     fn tray_menu_max_height(&self) -> f32 {
         (self.cfg.general.window_height as f32
             - self.top_margin()
             - self.bar_height()
+            - TRAY_MENU_GAP
             - BOTTOM_INSET
             - 12.0)
             .max(120.0)
@@ -1976,17 +1989,20 @@ impl Shell {
         let show_media_close = self.surface == Surface::Media;
         let tray_has = !self.tray_items.is_empty();
         let row_w = self.tray_row_width();
-        let margin = TRAY_INSET
-            + if (show_thumb || show_media_close) && tray_has {
-                TRAY_CARD - TRAY_OVERLAP
+        let has_slot = show_thumb || show_media_close;
+        // The media thumbnail/close button gets its own slot after the tray
+        // icons; neither the icons nor the slot overlap one another.
+        let total_w = row_w
+            + if has_slot {
+                TRAY_CARD + if tray_has { TRAY_GAP } else { 0.0 }
             } else {
                 0.0
             };
-        let tray_x = bar.x + w - margin - row_w;
+        let tray_x = bar.x + w - TRAY_INSET - total_w;
         let mut tray = Vec::new();
         let mut tray_icons = Vec::new();
         for (i, item) in self.tray_items.iter().enumerate() {
-            let x = tray_x + i as f32 * (TRAY_CARD - TRAY_OVERLAP);
+            let x = tray_x + i as f32 * (TRAY_CARD + TRAY_GAP);
             let rect = Rect::new(x, bar.y + (self.bar_height() - TRAY_CARD) / 2.0, TRAY_CARD, TRAY_CARD);
             layout.hits.push(Hit {
                 rect,
@@ -2027,7 +2043,7 @@ impl Shell {
         let hero_opacity = self.anims.hero_opacity.value(now);
         if self.media().active && hero_opacity > 0.001 && t < 0.999 {
             let small = Rect::new(
-                tray_x + row_w - TRAY_OVERLAP,
+                bar.x + w - TRAY_INSET - TRAY_CARD,
                 bar.y + (self.bar_height() - TRAY_CARD) / 2.0,
                 TRAY_CARD,
                 TRAY_CARD,
@@ -2338,16 +2354,10 @@ impl Shell {
             return;
         }
         let t = self.anims.hero.value(now);
-        let (_, art_h) = self.media_art_size();
-        let avail = layout.bar.w - 2.0 * INSET;
-        let ratio = if self.art_path == mv.art_url {
-            self.art_ratio.max(0.05)
-        } else {
-            1.0
-        };
-        let wide_enough = ratio >= avail / MEDIA_ART;
-        let big_w = if wide_enough { avail } else { MEDIA_ART * ratio };
-        let big_h = art_h.min(MEDIA_ART);
+        // Always morph toward the same aspect-fitted box the media panel
+        // lays out. Computing this from the animated pill width would let the
+        // ratio drift mid-transition and crop the artwork.
+        let (big_w, big_h) = self.media_art_size();
         let small = Rect::new(
             layout.pill.x + layout.bar.w - TRAY_INSET - TRAY_CARD,
             layout.pill.y + (self.bar_height() - TRAY_CARD) / 2.0,
@@ -2700,8 +2710,8 @@ impl Shell {
         let active = self.surface == Surface::Tray;
         let x = layout.pill.x + INSET;
         let w = layout.bar.w - 2.0 * INSET;
-        let start_y = layout.pill.y + self.bar_height();
-        let mut y = start_y;
+        let start_y = layout.pill.y + self.bar_height() + TRAY_MENU_GAP;
+        let mut y = start_y + TRAY_MENU_PAD;
         let mut rows = Vec::new();
         let mut last_bottom = start_y;
         for (i, entry) in self.tray_menu.iter().enumerate() {
@@ -2718,8 +2728,12 @@ impl Shell {
                 label: entry.label.clone(),
                 enabled: entry.enabled,
                 separator: entry.separator,
+                checkable: entry.checkable,
+                radio: entry.radio,
                 checked: entry.checked,
                 partial: entry.partial,
+                submenu: entry.submenu,
+                depth: entry.depth,
                 icon: if entry.icon.is_empty() {
                     None
                 } else {
@@ -2729,10 +2743,13 @@ impl Shell {
                 alpha: stagger_alpha(reveal, i, 0.08),
             });
             last_bottom = y + h;
-            y += h + 4.0;
+            y += h + TRAY_MENU_ROW_GAP;
         }
+        let card_h = (last_bottom + TRAY_MENU_PAD - start_y)
+            .max(0.0)
+            .min(self.tray_menu_max_height());
         layout.tray_menu = Some(TrayMenuLayout {
-            rect: Rect::new(x, start_y, w, (last_bottom - start_y).max(0.0)),
+            rect: Rect::new(x, start_y, w, card_h),
             rows,
         });
     }
@@ -3470,7 +3487,7 @@ mod tests {
         assert_eq!(SEARCH_FIELD_HEIGHT, 44.0);
         assert_eq!(TRAY_CARD, 28.0);
         assert_eq!(TRAY_ICON, 20.0);
-        assert_eq!(TRAY_OVERLAP, 6.0);
+        assert_eq!(TRAY_GAP, 6.0);
         assert_eq!(ITEM_HEIGHT, 52.0);
         assert_eq!(VOLUME_HEIGHT, 36.0);
         assert_eq!(WS_WIDTH_IDLE, WS_HEIGHT);
