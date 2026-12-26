@@ -148,6 +148,10 @@ pub struct Tween {
     pub current: f32,
     pub start: Instant,
     pub duration: f32,
+    /// Extra hold before a fade-in starts. Delayed tweens keep the container
+    /// animation independent from their content reveal and still retarget
+    /// cleanly from their current value when interrupted.
+    pub delay: f32,
     pub linear: bool,
 }
 
@@ -185,6 +189,14 @@ fn m3_standard(t: f32) -> f32 {
     cubic_bezier(0.2, 0.0, 0.0, 1.0, t)
 }
 
+/// Alpha for item index in a fading list. The first row follows the reveal
+/// directly; later rows arrive a little behind it, and every row reaches 1.0
+/// when the reveal reaches 1.0.
+fn stagger_alpha(reveal: f32, index: usize, step: f32) -> f32 {
+    let shift = index as f32 * step;
+    (reveal * (1.0 + shift) - shift).clamp(0.0, 1.0)
+}
+
 impl Tween {
     pub fn new(value: f32) -> Self {
         Self {
@@ -193,21 +205,36 @@ impl Tween {
             current: value,
             start: Instant::now(),
             duration: 0.0,
+            delay: 0.0,
             linear: false,
         }
     }
 
     pub fn set(&mut self, target: f32, duration: f32, now: Instant) {
+        self.set_delayed(target, duration, 0.0, now);
+    }
+
+    /// Like `set`, but holds the current value for `delay` seconds before
+    /// easing toward `target`. Used for content that should appear slightly
+    /// behind its growing container.
+    pub fn set_delayed(&mut self, target: f32, duration: f32, delay: f32, now: Instant) {
         if !target.is_finite() {
             return;
         }
         if (target - self.to).abs() < 0.001 {
             return;
         }
+        if duration <= 0.0 {
+            // Motion disabled: transitions are instant rather than leaving
+            // one frame at the previous value.
+            self.jump(target);
+            return;
+        }
         self.from = self.value(now);
         self.to = target;
         self.start = now;
-        self.duration = duration.max(0.0);
+        self.duration = duration;
+        self.delay = delay.max(0.0);
         self.linear = false;
     }
 
@@ -220,10 +247,15 @@ impl Tween {
         if (target - self.to).abs() < 0.00005 {
             return;
         }
+        if duration <= 0.0 {
+            self.jump(target);
+            return;
+        }
         self.from = self.value(now);
         self.to = target;
         self.start = now;
-        self.duration = duration.max(0.0);
+        self.duration = duration;
+        self.delay = 0.0;
         self.linear = true;
     }
 
@@ -235,6 +267,7 @@ impl Tween {
         self.to = target;
         self.current = target;
         self.duration = 0.0;
+        self.delay = 0.0;
         self.linear = false;
     }
 
@@ -242,13 +275,18 @@ impl Tween {
         if self.duration <= 0.0 || now <= self.start {
             return if now <= self.start { self.from } else { self.to };
         }
-        let t = ((now - self.start).as_secs_f32() / self.duration).clamp(0.0, 1.0);
+        let elapsed = (now - self.start).as_secs_f32() - self.delay;
+        if elapsed <= 0.0 {
+            return self.from;
+        }
+        let t = (elapsed / self.duration).clamp(0.0, 1.0);
         let e = if self.linear { t } else { m3_standard(t) };
         self.from + (self.to - self.from) * e
     }
 
     pub fn active(&self, now: Instant) -> bool {
-        self.duration > 0.0 && now < self.start + Duration::from_secs_f32(self.duration)
+        self.duration > 0.0
+            && now < self.start + Duration::from_secs_f32(self.delay + self.duration)
     }
 }
 
@@ -261,6 +299,10 @@ pub struct Anims {
     /// together with the slot width, so the two labels never touch while the
     /// date collapses on the way out of a wide state.
     pub date_gap: Tween,
+    /// Fade for the date text. It only rises once the slot has room for the
+    /// whole date and drops quickly when the island collapses, so a partially
+    /// clipped date is never painted.
+    pub date_alpha: Tween,
     pub workspaces: Tween,
     /// Per-item width (active indicator pill width when focused, compact width
     /// otherwise). Animating these individually lets the indicator glide
@@ -273,6 +315,13 @@ pub struct Anims {
     /// hover volume slider (1).
     pub control_morph: Tween,
     pub media_reveal: Tween,
+    /// Fade for the media transport controls, delayed slightly behind the
+    /// panel reveal and removed faster than the panel on close.
+    pub media_controls: Tween,
+    /// Content reveals for list-style panels. The container (pill/field)
+    /// animates first; rows fade in behind it.
+    pub launcher_reveal: Tween,
+    pub tray_reveal: Tween,
     pub hero: Tween,
     pub hero_opacity: Tween,
     pub osd: Tween,
@@ -289,6 +338,7 @@ impl Anims {
             height: Tween::new(0.0),
             date: Tween::new(0.0),
             date_gap: Tween::new(0.0),
+            date_alpha: Tween::new(0.0),
             workspaces: Tween::new(0.0),
             ws_widths: [Tween::new(WS_WIDTH_IDLE); 5],
             ws_active: [Tween::new(0.0); 5],
@@ -296,6 +346,9 @@ impl Anims {
             volume_reveal: Tween::new(0.0),
             control_morph: Tween::new(1.0),
             media_reveal: Tween::new(0.0),
+            media_controls: Tween::new(0.0),
+            launcher_reveal: Tween::new(0.0),
+            tray_reveal: Tween::new(0.0),
             hero: Tween::new(0.0),
             hero_opacity: Tween::new(0.0),
             osd: Tween::new(0.0),
@@ -310,6 +363,7 @@ impl Anims {
             || self.height.active(now)
             || self.date.active(now)
             || self.date_gap.active(now)
+            || self.date_alpha.active(now)
             || self.workspaces.active(now)
             || self.ws_widths.iter().any(|t| t.active(now))
             || self.ws_active.iter().any(|t| t.active(now))
@@ -317,6 +371,9 @@ impl Anims {
             || self.volume_reveal.active(now)
             || self.control_morph.active(now)
             || self.media_reveal.active(now)
+            || self.media_controls.active(now)
+            || self.launcher_reveal.active(now)
+            || self.tray_reveal.active(now)
             || self.hero.active(now)
             || self.hero_opacity.active(now)
             || self.osd.active(now)
@@ -378,6 +435,8 @@ pub struct ControlLayout {
     pub hovered: bool,
     /// Filled M3 primary button (the play/pause transport control).
     pub filled: bool,
+    /// Per-control reveal alpha (staggered slightly after the panel opens).
+    pub alpha: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -409,6 +468,7 @@ pub struct RowLayout {
     pub hovered: bool,
     pub confirming: bool,
     pub emoji: bool,
+    pub alpha: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -429,6 +489,7 @@ pub struct LauncherLayout {
     pub scroll_thumb: Option<Rect>,
     pub empty_hint: Option<(String, Rect)>,
     pub splash: Option<(Rect, String, Option<String>)>,
+    pub reveal: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -441,6 +502,7 @@ pub struct MenuRowLayout {
     pub partial: bool,
     pub icon: Option<String>,
     pub hovered: bool,
+    pub alpha: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -464,6 +526,7 @@ pub struct Layout {
     pub workspaces: Vec<(Rect, i32, f32)>,
     pub workspace_focus: f32,
     pub date: Option<(Rect, String)>,
+    pub date_alpha: f32,
     pub time: (f32, f32, String),
     pub tray: Vec<(Rect, usize)>,
     pub tray_icons: Vec<Option<Arc<DecodedImage>>>,
@@ -1691,9 +1754,23 @@ impl Shell {
         self.anims
             .date_gap
             .set(if wide { 8.0 } else { 0.0 }, self.motion(220.0), now);
-        self.anims
-            .workspaces
-            .set(if self.expanded() { 1.0 } else { 0.0 }, self.motion(220.0), now);
+        // Only show the date once its slot actually has room for the whole
+        // string; on collapse the text fades out quickly so it is never seen
+        // clipped by the shrinking slot or colliding with the workspace dots.
+        let date_room = wide && date_w > 0.0 && self.anims.date.value(now) >= date_w - 0.5;
+        self.anims.date_alpha.set(
+            if date_room { 1.0 } else { 0.0 },
+            self.motion(if date_room { 100.0 } else { 50.0 }),
+            now,
+        );
+        // Workspace shapes leave early on collapse instead of lingering over
+        // the clock as the pill narrows.
+        let ws_target = if self.expanded() { 1.0 } else { 0.0 };
+        self.anims.workspaces.set(
+            ws_target,
+            self.motion(if ws_target > 0.5 { 180.0 } else { 55.0 }),
+            now,
+        );
         let ws_dur = self.motion(120.0);
         for i in 0..5 {
             let focused = self.focused_ws == (i + 1) as i32;
@@ -1709,9 +1786,10 @@ impl Shell {
             self.motion(220.0),
             now,
         );
+        let volume_target = if self.volume_visible() { 1.0 } else { 0.0 };
         self.anims.volume_reveal.set(
-            if self.volume_visible() { 1.0 } else { 0.0 },
-            self.motion(120.0),
+            volume_target,
+            self.motion(if volume_target > 0.5 { 160.0 } else { 90.0 }),
             now,
         );
         // Search input (0) <-> volume slider (1): launcher opens toward the
@@ -1726,6 +1804,27 @@ impl Shell {
             self.motion(220.0),
             now,
         );
+        if self.media_shown() {
+            self.anims
+                .media_controls
+                .set_delayed(1.0, self.motion(180.0), self.motion(90.0), now);
+        } else {
+            self.anims.media_controls.set(0.0, self.motion(70.0), now);
+        }
+        if self.surface == Surface::Launcher {
+            self.anims
+                .launcher_reveal
+                .set_delayed(1.0, self.motion(180.0), self.motion(100.0), now);
+        } else {
+            self.anims.launcher_reveal.set(0.0, self.motion(70.0), now);
+        }
+        if self.surface == Surface::Tray {
+            self.anims
+                .tray_reveal
+                .set_delayed(1.0, self.motion(200.0), self.motion(80.0), now);
+        } else {
+            self.anims.tray_reveal.set(0.0, self.motion(70.0), now);
+        }
         self.anims.hero.set(
             if self.media_shown() { 1.0 } else { 0.0 },
             self.motion(240.0),
@@ -1813,8 +1912,8 @@ impl Shell {
         self.layout_notifications(&mut layout, now);
         self.layout_volume(&mut layout, now);
         self.layout_media(&mut layout, now);
-        self.layout_launcher(&mut layout);
-        self.layout_tray_menu(&mut layout);
+        self.layout_launcher(&mut layout, now);
+        self.layout_tray_menu(&mut layout, now);
         self.layout_hero(&mut layout, now);
         self.layout_osd(&mut layout, now);
         layout
@@ -1860,12 +1959,14 @@ impl Shell {
         let (time, date) = self.clock_string();
         let time_w = self.fonts.measure(&time, CLOCK_PX, true);
         let date_w = self.anims.date.value(now);
+        let date_alpha = self.anims.date_alpha.value(now).clamp(0.0, 1.0);
+        layout.date_alpha = date_alpha;
         let spacing = self.anims.date_gap.value(now);
         let total = date_w + spacing + time_w;
         let start = bar.x + (w - total) / 2.0;
         let line = self.fonts.line_height(CLOCK_PX, true);
         let top = bar.y + (self.bar_height() - line) / 2.0;
-        if date_w > 0.5 {
+        if date_w > 0.5 && date_alpha > 0.001 {
             layout.date = Some((Rect::new(start, top, date_w, line), date));
         }
         layout.time = (start + date_w + spacing, top, time);
@@ -2040,10 +2141,8 @@ impl Shell {
 
     fn layout_volume(&mut self, layout: &mut Layout, now: Instant) {
         let morph = layout.control_morph;
-        let show_for_launcher = self.surface == Surface::Launcher && morph > 0.001;
-        if !self.volume_visible() && !show_for_launcher {
-            return;
-        }
+        // Keep the row laid out while its reveal tween is still fading out
+        // after hover ends; the height tween shrinks underneath it.
         let reveal = self.anims.volume_reveal.value(now) * morph;
         layout.volume_reveal = reveal;
         if reveal <= 0.001 {
@@ -2100,7 +2199,7 @@ impl Shell {
                 "\u{f057e}".to_string()
             }
         };
-        if morph > 0.05 {
+        if morph > 0.05 && reveal > 0.05 {
             layout.hits.push(Hit {
                 rect: mute,
                 action: Action::VolumeMute,
@@ -2185,8 +2284,9 @@ impl Shell {
         let gap = 20.0;
         let box_w = 44.0;
         let row_w = box_w * 3.0 + gap * 2.0;
+        let controls_reveal = self.anims.media_controls.value(now).clamp(0.0, 1.0);
         let mut bx = layout.pill.x + (layout.bar.w - row_w) / 2.0;
-        for (action, glyph, size, enabled, filled) in buttons {
+        for (index, (action, glyph, size, enabled, filled)) in buttons.into_iter().enumerate() {
             let rect = Rect::new(
                 bx,
                 controls_y + (MEDIA_CONTROLS_H - 36.0) / 2.0,
@@ -2204,6 +2304,7 @@ impl Shell {
                 enabled,
                 hovered,
                 filled,
+                alpha: stagger_alpha(controls_reveal, index, 0.08),
             });
             bx += box_w + gap;
         }
@@ -2332,11 +2433,12 @@ impl Shell {
         )
     }
 
-    fn layout_launcher(&mut self, layout: &mut Layout) {
-        let visible = self.surface == Surface::Launcher || self.closing == Some(Surface::Launcher);
-        if !visible {
+    fn layout_launcher(&mut self, layout: &mut Layout, now: Instant) {
+        let shown = self.surface == Surface::Launcher || self.closing == Some(Surface::Launcher);
+        if !shown {
             return;
         }
+        let reveal = self.anims.launcher_reveal.value(now).clamp(0.0, 1.0);
         let x = layout.pill.x;
         let y = layout.pill.y + self.bar_height();
         let w = layout.bar.w;
@@ -2448,7 +2550,7 @@ impl Shell {
         };
         let list = Rect::new(x + INSET, list_y, w - 2.0 * INSET, list_h);
         let mut rows = Vec::new();
-        if active && self.launcher.show_list() {
+        if shown && self.launcher.show_list() {
             let results = &self.launcher.results;
             let scroll = self.launcher.scroll;
             for (i, entry) in results.iter().enumerate() {
@@ -2478,7 +2580,7 @@ impl Shell {
                     entry.generic.clone()
                 };
                 let visible = rect.y >= list_y - 1.0 && rect.bottom() <= list_y + list_h + 1.0;
-                if visible {
+                if active && visible {
                     layout.hits.push(Hit {
                         rect,
                         action: Action::LauncherRow(i),
@@ -2495,6 +2597,7 @@ impl Shell {
                     hovered: self.hover_action == Some(Action::LauncherRow(i)),
                     confirming,
                     emoji: entry.kind == EntryKind::Emoji,
+                    alpha: stagger_alpha(reveal, i, 0.06),
                 });
             }
         }
@@ -2581,10 +2684,11 @@ impl Shell {
             scroll_thumb,
             empty_hint,
             splash,
+            reveal,
         });
     }
 
-    fn layout_tray_menu(&mut self, layout: &mut Layout) {
+    fn layout_tray_menu(&mut self, layout: &mut Layout, now: Instant) {
         let visible = self.surface == Surface::Tray || self.closing == Some(Surface::Tray);
         if !visible {
             return;
@@ -2592,6 +2696,8 @@ impl Shell {
         if self.tray_menu.is_empty() {
             return;
         }
+        let reveal = self.anims.tray_reveal.value(now).clamp(0.0, 1.0);
+        let active = self.surface == Surface::Tray;
         let x = layout.pill.x + INSET;
         let w = layout.bar.w - 2.0 * INSET;
         let start_y = layout.pill.y + self.bar_height();
@@ -2601,7 +2707,7 @@ impl Shell {
         for (i, entry) in self.tray_menu.iter().enumerate() {
             let h = if entry.separator { 9.0 } else { TRAY_ITEM_HEIGHT };
             let rect = Rect::new(x, y, w, h);
-            if !entry.separator && entry.enabled {
+            if active && !entry.separator && entry.enabled {
                 layout.hits.push(Hit {
                     rect,
                     action: Action::TrayMenuRow(i),
@@ -2620,6 +2726,7 @@ impl Shell {
                     Some(entry.icon.clone())
                 },
                 hovered: self.menu_hover_row == Some(i),
+                alpha: stagger_alpha(reveal, i, 0.08),
             });
             last_bottom = y + h;
             y += h + 4.0;
@@ -3313,6 +3420,46 @@ mod tests {
         assert_eq!(t.value(now + Duration::from_millis(50)), 0.0);
         t.set(10.0, 100.0, now);
         assert!(t.value(now + Duration::from_millis(50)) > 0.0);
+    }
+
+    #[test]
+    fn tween_delay_and_interruption_stay_continuous() {
+        let now = Instant::now();
+        let mut t = Tween::new(0.0);
+        t.set_delayed(1.0, 0.2, 0.1, now);
+        assert_eq!(t.value(now + Duration::from_millis(50)), 0.0);
+        assert!(t.value(now + Duration::from_millis(200)) > 0.0);
+        assert!(t.active(now + Duration::from_millis(250)));
+        assert!((t.value(now + Duration::from_millis(350)) - 1.0).abs() < 1e-4);
+
+        // Reversing mid-flight must start from the current value.
+        let mut u = Tween::new(0.0);
+        u.set(1.0, 0.24, now);
+        let mid = u.value(now + Duration::from_millis(80));
+        assert!(mid > 0.0 && mid < 1.0);
+        let at = now + Duration::from_millis(80);
+        u.set_delayed(0.0, 0.09, 0.0, at);
+        assert!((u.value(at) - mid).abs() < 1e-4);
+        assert!(u.value(at + Duration::from_millis(45)) < mid);
+        assert!(u.value(at + Duration::from_millis(45)) > 0.0);
+    }
+
+    #[test]
+    fn tween_zero_duration_jumps() {
+        let now = Instant::now();
+        let mut t = Tween::new(0.0);
+        t.set(1.0, 0.0, now);
+        assert_eq!(t.value(now), 1.0);
+        assert!(!t.active(now));
+    }
+
+    #[test]
+    fn stagger_alpha_reaches_one() {
+        assert_eq!(stagger_alpha(0.0, 4, 0.08), 0.0);
+        assert!((stagger_alpha(1.0, 4, 0.08) - 1.0).abs() < 1e-6);
+        let a = stagger_alpha(0.5, 0, 0.08);
+        let b = stagger_alpha(0.5, 4, 0.08);
+        assert!(b < a);
     }
 
     #[test]

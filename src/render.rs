@@ -244,6 +244,11 @@ pub fn draw(shell: &mut Shell, layout: &Layout, full: &mut PixmapMut, damage: Bo
         } else {
             None
         };
+        // Artwork shares one element between the bar thumbnail and the media
+        // panel, but paints underneath the header so it never covers the clock
+        // or tray icons while morphing.
+        p.draw_hero(layout);
+        timer.mark("hero");
         p.draw_bar(layout);
         timer.mark("bar");
         p.draw_notifications(layout);
@@ -265,8 +270,6 @@ pub fn draw(shell: &mut Shell, layout: &Layout, full: &mut PixmapMut, damage: Bo
         timer.mark("launcher");
         p.draw_tray_menu(layout);
         timer.mark("traymenu");
-        p.draw_hero(layout);
-        timer.mark("hero");
         p.draw_media_close(layout);
         timer.mark("close");
     }
@@ -597,19 +600,20 @@ impl<'a> Painter<'a> {
 
         if let Some((rect, date)) = &layout.date {
             let r = *rect;
-            if r.w >= 1.0 {
+            let alpha = layout.date_alpha.clamp(0.0, 1.0);
+            if r.w > 0.5 && alpha > 0.001 {
                 let lh = self.fonts.line_height(DATE_PX, true);
                 let top = r.y + (r.h - lh) / 2.0;
-                let x = r.x - self.ox;
-                let y = top - self.oy;
-                self.fonts.draw_text_clipped(
-                    &mut self.pix,
+                // Draw the whole date rather than clipping it to the tweening
+                // slot. It only fades in once the slot fits it; while fading
+                // out on collapse the full string stays right-aligned against
+                // the clock until it disappears.
+                self.text_right(
                     date,
-                    x,
-                    y,
-                    r.w,
+                    r.right(),
+                    top,
                     DATE_PX,
-                    theme.on_surface_variant,
+                    theme.on_surface_variant.scale_alpha(alpha),
                     true,
                 );
             }
@@ -969,21 +973,25 @@ impl<'a> Painter<'a> {
             media.seek_hover,
         );
         for control in &media.controls {
+            let a = alpha * control.alpha.clamp(0.0, 1.0);
+            if a <= 0.001 {
+                continue;
+            }
             let cx = control.rect.x + control.rect.w / 2.0;
             let cy = control.rect.y + control.rect.h / 2.0;
             if control.filled {
                 let enabled = control.enabled;
                 let fill = if enabled {
-                    theme.primary.scale_alpha(alpha)
+                    theme.primary.scale_alpha(a)
                 } else {
-                    theme.on_surface.scale_alpha(alpha * 0.38)
+                    theme.on_surface.scale_alpha(a * 0.38)
                 };
                 self.fill_rect(Rect::new(cx - 18.0, cy - 18.0, 36.0, 36.0), 18.0, fill);
                 if control.hovered && enabled {
                     self.fill_rect(
                         Rect::new(cx - 18.0, cy - 18.0, 36.0, 36.0),
                         18.0,
-                        theme.on_primary.with_alpha(28).scale_alpha(alpha),
+                        theme.on_primary.with_alpha(28).scale_alpha(a),
                     );
                 }
                 let color = if enabled {
@@ -996,7 +1004,7 @@ impl<'a> Painter<'a> {
                     cx,
                     cy,
                     control.size,
-                    color.scale_alpha(alpha),
+                    color.scale_alpha(a),
                     true,
                 );
             } else {
@@ -1004,7 +1012,7 @@ impl<'a> Painter<'a> {
                     self.fill_rect(
                         Rect::new(cx - 17.0, cy - 17.0, 34.0, 34.0),
                         17.0,
-                        theme.hover().scale_alpha(alpha),
+                        theme.hover().scale_alpha(a),
                     );
                 }
                 let color = if control.enabled {
@@ -1017,7 +1025,7 @@ impl<'a> Painter<'a> {
                     cx,
                     cy,
                     control.size,
-                    color.scale_alpha(alpha),
+                    color.scale_alpha(a),
                     true,
                 );
             }
@@ -1036,6 +1044,39 @@ impl<'a> Painter<'a> {
         // card and cross-fades its content.
         let radius = (SEARCH_FIELD_HEIGHT * 0.5)
             + (CARD_RADIUS - SEARCH_FIELD_HEIGHT * 0.5) * layout.control_morph;
+        // Result rows fade in slightly behind the morphing search field.
+        // Painting them first keeps the shared field above the rows while it
+        // travels between the launcher and hover positions.
+        let reveal = launcher.reveal.clamp(0.0, 1.0);
+        if reveal > 0.001 {
+            let saved = self.clip;
+            if let Some(list_clip) = self.clip_to(launcher.list_rect) {
+                self.set_clip(Some(list_clip));
+                for row in &launcher.rows {
+                    if row.alpha > 0.001 {
+                        self.draw_launcher_row(row, row.alpha);
+                    }
+                }
+                if let Some(thumb) = launcher.scroll_thumb {
+                    self.fill_rect(
+                        thumb,
+                        thumb.w / 2.0,
+                        theme.outline.scale_alpha(0.65 * reveal),
+                    );
+                }
+                self.set_clip(saved);
+            }
+            if let Some((text, rect)) = &launcher.empty_hint {
+                self.text_center(
+                    text,
+                    rect.x + rect.w / 2.0,
+                    rect.y + rect.h / 2.0,
+                    14.0,
+                    theme.on_surface_variant.scale_alpha(reveal),
+                    false,
+                );
+            }
+        }
         if search_alpha > 0.001 {
             self.fill_rect(field, radius, theme.card().scale_alpha(search_alpha));
             if let Some((glyph, rect, primary)) = &launcher.glyph {
@@ -1144,35 +1185,6 @@ impl<'a> Painter<'a> {
                 );
             }
         }
-        // Result list is clipped to its viewport. While the bar is morphing it
-        // stays hidden so it cannot paint over the shared control.
-        if search_alpha > 0.999 {
-            let saved = self.clip;
-            if let Some(list_clip) = self.clip_to(launcher.list_rect) {
-                self.set_clip(Some(list_clip));
-                for row in &launcher.rows {
-                    self.draw_launcher_row(row);
-                }
-                if let Some(thumb) = launcher.scroll_thumb {
-                    self.fill_rect(
-                        thumb,
-                        thumb.w / 2.0,
-                        theme.outline.scale_alpha(0.65),
-                    );
-                }
-                self.set_clip(saved);
-            }
-            if let Some((text, rect)) = &launcher.empty_hint {
-                self.text_center(
-                    text,
-                    rect.x + rect.w / 2.0,
-                    rect.y + rect.h / 2.0,
-                    14.0,
-                    theme.on_surface_variant,
-                    false,
-                );
-            }
-        }
         if let Some((rect, glyph, icon)) = &launcher.splash {
             if let Some(icon) = icon {
                 if let Some(img) = self.images.image(icon, 256) {
@@ -1199,13 +1211,21 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn draw_launcher_row(&mut self, row: &RowLayout) {
+    fn draw_launcher_row(&mut self, row: &RowLayout, alpha: f32) {
+        let alpha = alpha.clamp(0.0, 1.0);
+        if alpha <= 0.001 {
+            return;
+        }
         let theme = self.theme;
         let rect = row.rect;
         if row.selected {
-            self.fill_rect(rect, CARD_RADIUS, theme.secondary_container);
+            self.fill_rect(
+                rect,
+                CARD_RADIUS,
+                theme.secondary_container.scale_alpha(alpha),
+            );
         } else if row.hovered {
-            self.fill_rect(rect, CARD_RADIUS, theme.hover());
+            self.fill_rect(rect, CARD_RADIUS, theme.hover().scale_alpha(alpha));
         }
         let icon_rect = Rect::new(
             rect.x + 12.0,
@@ -1223,7 +1243,7 @@ impl<'a> Painter<'a> {
                         &img,
                         (r.x, r.y, r.w, r.h),
                         8.0,
-                        1.0,
+                        alpha,
                         self.clip,
                     );
                 } else {
@@ -1232,7 +1252,7 @@ impl<'a> Painter<'a> {
                         &img,
                         (r.x, r.y, r.w, r.h),
                         0.0,
-                        1.0,
+                        alpha,
                         self.clip,
                     );
                 }
@@ -1246,7 +1266,8 @@ impl<'a> Painter<'a> {
                 theme.on_secondary_container
             } else {
                 theme.on_surface
-            };
+            }
+            .scale_alpha(alpha);
             let glyph = if row.glyph.is_empty() {
                 "\u{f009}".to_string()
             } else {
@@ -1287,7 +1308,8 @@ impl<'a> Painter<'a> {
                 theme.on_secondary_container
             } else {
                 theme.on_surface
-            },
+            }
+            .scale_alpha(alpha),
             true,
         );
         y += title_h + 4.0;
@@ -1299,7 +1321,15 @@ impl<'a> Painter<'a> {
             } else {
                 theme.on_surface_variant
             };
-            self.text_clipped(&row.generic, text_x, y, text_w, 13.0, color, false);
+            self.text_clipped(
+                &row.generic,
+                text_x,
+                y,
+                text_w,
+                13.0,
+                color.scale_alpha(alpha),
+                false,
+            );
         }
     }
 
@@ -1316,6 +1346,10 @@ impl<'a> Painter<'a> {
         // M3 menu surface: a tonal card one step above the island.
         self.fill_rect(menu.rect, CARD_RADIUS, theme.card());
         for row in &menu.rows {
+            let alpha = row.alpha.clamp(0.0, 1.0);
+            if alpha <= 0.001 {
+                continue;
+            }
             if row.separator {
                 self.fill_rect(
                     Rect::new(
@@ -1325,7 +1359,7 @@ impl<'a> Painter<'a> {
                         1.0,
                     ),
                     0.0,
-                    theme.outline_variant,
+                    theme.outline_variant.scale_alpha(alpha),
                 );
                 continue;
             }
@@ -1336,7 +1370,7 @@ impl<'a> Painter<'a> {
                     (row.rect.w - 8.0).max(1.0),
                     row.rect.h,
                 );
-                self.fill_rect(r, 8.0, theme.hover());
+                self.fill_rect(r, 8.0, theme.hover().scale_alpha(alpha));
             }
             let lead = Rect::new(
                 row.rect.x + 10.0,
@@ -1350,11 +1384,16 @@ impl<'a> Painter<'a> {
                     lead.x + lead.w / 2.0,
                     lead.y + lead.h / 2.0,
                     13.0,
-                    theme.primary,
+                    theme.primary.scale_alpha(alpha),
                     true,
                 );
             } else if let Some(icon) = &row.icon {
-                self.icon(icon, lead, 16, if row.enabled { 1.0 } else { 0.38 });
+                self.icon(
+                    icon,
+                    lead,
+                    16,
+                    alpha * if row.enabled { 1.0 } else { 0.38 },
+                );
             }
             let text_x = lead.right() + 8.0;
             let text_w = (row.rect.right() - 10.0 - text_x).max(10.0);
@@ -1364,11 +1403,12 @@ impl<'a> Painter<'a> {
                 row.rect.y + (row.rect.h - self.fonts.line_height(16.0, true)) / 2.0,
                 text_w,
                 16.0,
-                if row.enabled {
+                (if row.enabled {
                     theme.on_surface
                 } else {
                     theme.on_surface.scale_alpha(0.38)
-                },
+                })
+                .scale_alpha(alpha),
                 true,
             );
         }
