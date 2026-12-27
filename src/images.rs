@@ -873,7 +873,12 @@ fn fill_path_clipped(
     if ix1 <= ix0 || iy1 <= iy0 {
         return;
     }
-    let Some(mut mask) = Mask::new((ix1 - ix0) as u32, (iy1 - iy0) as u32) else {
+    let mw = (ix1 - ix0) as u32;
+    let mh = (iy1 - iy0) as u32;
+    if mw == 0 || mh == 0 {
+        return;
+    }
+    let Some(mut mask) = Mask::new(mw, mh) else {
         return;
     };
     mask.fill_path(
@@ -882,11 +887,38 @@ fn fill_path_clipped(
         true,
         Transform::from_translate(-ix0, -iy0),
     );
-    let mut paint = tiny_skia::Paint::default();
-    paint.set_color(color.to_color());
-    paint.anti_alias = true;
-    if let Some(rect) = tiny_skia::Rect::from_ltrb(ix0, iy0, ix1, iy1) {
-        pixmap.fill_rect(rect, &paint, Transform::identity(), Some(&mask));
+    // tiny_skia samples masks in absolute pixmap coordinates, so a clip-sized
+    // mask cannot be passed to `fill_rect` at an offset. Blit the local mask
+    // coverage ourselves; otherwise clipped rounded shapes at x/y != 0 vanish.
+    let ix0 = ix0 as i32;
+    let iy0 = iy0 as i32;
+    let stride = pixmap.width() as usize * 4;
+    let data = pixmap.data_mut();
+    let coverage = mask.data();
+    let (cr, cg, cb, ca) = (
+        color.r as u32,
+        color.g as u32,
+        color.b as u32,
+        color.a as u32,
+    );
+    for my in 0..mh as usize {
+        let py = iy0 as usize + my;
+        if py * stride >= data.len() {
+            break;
+        }
+        for mx in 0..mw as usize {
+            let cov = coverage[my * mw as usize + mx] as u32;
+            if cov == 0 {
+                continue;
+            }
+            let px = ix0 as usize + mx;
+            let idx = py * stride + px * 4;
+            if idx + 3 >= data.len() {
+                continue;
+            }
+            let a8 = (cov * ca + 127) / 255;
+            blend_rgba(data, idx, cr, cg, cb, a8);
+        }
     }
 }
 
@@ -1445,5 +1477,33 @@ pub fn composite_fade(
             dp[2] = ((sp[2] as u32 * f + dp[2] as u32 * inv + 128) >> 8).min(255) as u8;
             dp[3] = ((sa * f + dp[3] as u32 * inv + 128) >> 8).min(255) as u8;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tiny_skia::Pixmap;
+
+    #[test]
+    fn clipped_rounded_fill_paints_at_offset_clip() {
+        let mut pixmap = Pixmap::new(200, 120).unwrap();
+        let clip = Some((20.0, 20.0, 120.0, 80.0));
+        // Deliberately overflow the clip bounds slightly so the clipped path
+        // branch runs at a non-zero clip origin.
+        fill_rounded_clipped(
+            &mut pixmap.as_mut(),
+            19.5,
+            30.0,
+            102.0,
+            30.0,
+            10.0,
+            Rgba::new(255, 0, 0, 255),
+            clip,
+        );
+        let inside = pixmap.pixel(60, 45).unwrap();
+        assert_eq!((inside.red(), inside.green(), inside.blue(), inside.alpha()), (255, 0, 0, 255));
+        let outside = pixmap.pixel(60, 15).unwrap();
+        assert_eq!(outside.alpha(), 0);
     }
 }
