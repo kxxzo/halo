@@ -30,8 +30,8 @@ pub const CLOSE_ZONE: f32 = 34.0;
 pub const VOLUME_HEIGHT: f32 = 36.0;
 pub const BOTTOM_INSET: f32 = 14.0;
 /// Minimum compact-tier width. The configured notification width sets the
-/// shared compact width for hover, media, notifications and tray so the header
-/// never reflows between those surfaces.
+/// shared compact width for hover, notifications and tray; the media panel can
+/// use an artwork-fitted width between this floor and that compact width.
 pub const MEDIA_WIDTH: f32 = 340.0;
 pub const TRAY_MENU_WIDTH: f32 = 340.0;
 pub const ITEM_HEIGHT: f32 = 52.0;
@@ -45,7 +45,6 @@ pub const TRAY_ICON: f32 = 20.0;
 pub const TRAY_GAP: f32 = 6.0;
 pub const TRAY_INSET: f32 = 8.0;
 pub const WORKSPACE_INSET: f32 = 18.0;
-pub const MEDIA_ART: f32 = 200.0;
 /// Artwork corner radius when the hero has morphed into the media panel.
 pub const ART_RADIUS: f32 = 12.0;
 /// Height of the filled M3 launcher search bar.
@@ -92,9 +91,6 @@ pub const NOTIF_CLEAR_GAP: f32 = 4.0;
 pub const EMOJI_CELL: f32 = 48.0;
 pub const EMOJI_GAP: f32 = 8.0;
 pub const EMOJI_STEP: f32 = EMOJI_CELL + EMOJI_GAP;
-/// Launcher footer key hints.
-pub const LAUNCHER_HINT_H: f32 = 20.0;
-pub const LAUNCHER_HINT_GAP: f32 = 4.0;
 pub const MEDIA_SLIDER_H: f32 = 18.0;
 pub const MEDIA_CONTROLS_H: f32 = 36.0;
 
@@ -527,7 +523,6 @@ pub struct LauncherLayout {
     pub list_rect: Rect,
     pub rows: Vec<RowLayout>,
     pub emoji_grid: Vec<EmojiCellLayout>,
-    pub hint: Option<(String, Rect)>,
     pub scroll_thumb: Option<Rect>,
     pub empty_hint: Option<(String, Rect)>,
     pub splash: Option<(Rect, String, Option<String>)>,
@@ -767,8 +762,6 @@ impl Shell {
             - self.bar_height()
             - self.launcher_search_height()
             - SEARCH_LIST_GAP
-            - LAUNCHER_HINT_GAP
-            - LAUNCHER_HINT_H
             - BOTTOM_INSET
             - 4.0;
         let fit = ((avail + ITEM_SPACING) / (ITEM_HEIGHT + ITEM_SPACING))
@@ -1086,15 +1079,11 @@ impl Shell {
     fn launcher_height(&self) -> f32 {
         let base = self.bar_height() + self.launcher_search_height();
         if self.launcher.show_list() {
-            base + SEARCH_LIST_GAP
-                + self.launcher_list_height()
-                + LAUNCHER_HINT_GAP
-                + LAUNCHER_HINT_H
-                + BOTTOM_INSET
+            base + SEARCH_LIST_GAP + self.launcher_list_height() + BOTTOM_INSET
         } else {
-            // Calculator hides the list; keep a hint row and the same bottom
-            // breathing room so the search field never touches the pill edge.
-            base + LAUNCHER_HINT_GAP + LAUNCHER_HINT_H + BOTTOM_INSET
+            // Calculator hides the list; keep the same bottom breathing room
+            // so the search field never touches the pill edge.
+            base + BOTTOM_INSET
         }
     }
 
@@ -1102,31 +1091,21 @@ impl Shell {
         self.bar_height() + self.media_content_height() + BOTTOM_INSET
     }
 
-    /// Displayed artwork box (width, height) for the media panel. Wide art
-    /// fills the panel width; everything else fits the 200 px slot. The box is
-    /// top-aligned under the bar so there is never a gap above the artwork.
-    fn media_art_size(&self) -> (f32, f32) {
-        let avail = self.compact_width() - 2.0 * INSET;
+    fn media_art_ratio(&self) -> f32 {
         let mv = self.media();
-        let ratio = if self.art_path == mv.art_url {
+        if self.art_path == mv.art_url {
             self.art_ratio.max(0.05)
         } else {
             1.0
-        };
-        let wide_enough = ratio >= avail / MEDIA_ART;
-        if wide_enough {
-            (avail, avail / ratio)
-        } else {
-            (MEDIA_ART * ratio, MEDIA_ART)
         }
     }
 
-    fn media_content_height(&self) -> f32 {
+    /// Height of the media panel's title, metadata, slider and controls,
+    /// excluding the artwork itself.
+    fn media_chrome_height(&self) -> f32 {
         let title_h = self.fonts.line_height(MEDIA_TITLE_PX, true).max(20.0);
         let artist_h = self.fonts.line_height(MEDIA_ARTIST_PX, false).max(18.0);
-        let (_, art_h) = self.media_art_size();
-        art_h
-            + 12.0
+        12.0
             + title_h
             + 2.0
             + artist_h
@@ -1134,6 +1113,51 @@ impl Shell {
             + MEDIA_SLIDER_H
             + 10.0
             + MEDIA_CONTROLS_H
+    }
+
+    /// Tallest artwork that still fits the configured layer height with the
+    /// header, metadata, controls and bottom inset accounted for.
+    fn media_art_max_height(&self) -> f32 {
+        (self.cfg.general.window_height as f32
+            - self.top_margin()
+            - self.bar_height()
+            - BOTTOM_INSET
+            - 4.0
+            - self.media_chrome_height())
+            .max(120.0)
+    }
+
+    /// Media panel width. Wide artwork expands to the shared compact width;
+    /// tall/square artwork shrinks the panel around the art down to the
+    /// compact minimum instead of leaving large empty side margins.
+    fn media_width(&self) -> f32 {
+        let compact = self.compact_width();
+        let ratio = self.media_art_ratio();
+        let avail = compact - 2.0 * INSET;
+        let max_h = self.media_art_max_height();
+        if avail / ratio <= max_h {
+            compact
+        } else {
+            (max_h * ratio + 2.0 * INSET)
+                .ceil()
+                .clamp(MEDIA_WIDTH, compact)
+        }
+    }
+
+    /// Displayed artwork box `(width, height)` for the media panel: fit the
+    /// artwork inside the panel width and available height without cropping,
+    /// so it fills the player as far as its aspect ratio allows.
+    fn media_art_size(&self) -> (f32, f32) {
+        let ratio = self.media_art_ratio();
+        let avail = self.media_width() - 2.0 * INSET;
+        let max_h = self.media_art_max_height();
+        let w = avail.min(max_h * ratio);
+        (w, w / ratio)
+    }
+
+    fn media_content_height(&self) -> f32 {
+        let (_, art_h) = self.media_art_size();
+        art_h + self.media_chrome_height()
     }
 
     fn tray_row_width(&self) -> f32 {
@@ -1156,7 +1180,8 @@ impl Shell {
     fn target_width(&self) -> f32 {
         match self.surface {
             Surface::Launcher => self.cfg.launcher.width as f32,
-            Surface::Media | Surface::Notifications | Surface::Tray => self.compact_width(),
+            Surface::Media => self.media_width(),
+            Surface::Notifications | Surface::Tray => self.compact_width(),
             Surface::None => {
                 if self.hovered || self.preview {
                     self.compact_width()
@@ -2682,12 +2707,6 @@ impl Shell {
             0.0
         };
         let list = Rect::new(x + INSET, list_y, w - 2.0 * INSET, list_h);
-        let hint_y = if self.launcher.show_list() {
-            list_y + list_h + LAUNCHER_HINT_GAP
-        } else {
-            y + search_h + LAUNCHER_HINT_GAP
-        };
-        let hint_rect = Rect::new(x + INSET, hint_y, w - 2.0 * INSET, LAUNCHER_HINT_H);
         let emoji_cols = self.emoji_columns();
         let mut rows = Vec::new();
         let mut emoji_grid = Vec::new();
@@ -2912,7 +2931,6 @@ impl Shell {
             list_rect: list,
             rows,
             emoji_grid,
-            hint: Some((self.launcher.key_hints().to_string(), hint_rect)),
             scroll_thumb,
             empty_hint,
             splash,

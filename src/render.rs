@@ -1254,19 +1254,6 @@ impl<'a> Painter<'a> {
                 );
             }
         }
-        if let Some((hint, rect)) = &launcher.hint {
-            if reveal > 0.001 {
-                let lh = self.fonts.line_height(11.0, false);
-                self.text_center(
-                    hint,
-                    rect.x + rect.w / 2.0,
-                    rect.y + (rect.h - lh) / 2.0,
-                    11.0,
-                    theme.on_surface_variant.scale_alpha(reveal * 0.82),
-                    false,
-                );
-            }
-        }
         if let Some((rect, glyph, icon)) = &launcher.splash {
             if let Some(icon) = icon {
                 if let Some(img) = self.images.image(icon, 256) {

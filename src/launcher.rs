@@ -351,17 +351,6 @@ impl Launcher {
         5
     }
 
-    /// Short key hints. Every token is an actual binding handled by the shell.
-    pub fn key_hints(&self) -> &'static str {
-        match self.mode {
-            Mode::Normal => "↑↓ select · Enter open · > tools · Esc close",
-            Mode::Menu => "↑↓ select · Enter/Tab open · Esc close",
-            Mode::Calc => "Enter copy · Esc close",
-            Mode::Emoji => "Arrows select · Enter copy · Esc close",
-            Mode::Clipboard => "↑↓ select · Enter copy · Shift+Del delete · Esc close",
-        }
-    }
-
     pub fn result_count(&self) -> usize {
         self.results.len()
     }
