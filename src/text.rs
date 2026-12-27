@@ -413,43 +413,6 @@ impl FontSet {
         self.draw_text_baseline(pixmap, text, x, top + ascent, px, color, bold);
     }
 
-    pub fn draw_text_clipped(
-        &mut self,
-        pixmap: &mut PixmapMut<'_>,
-        text: &str,
-        x: f32,
-        top: f32,
-        width: f32,
-        px: f32,
-        color: Rgba,
-        bold: bool,
-    ) {
-        let ascent = self.ascent(px, bold);
-        let limit = (x + width).ceil() as i32;
-        let mut pen = x;
-        let baseline = top + ascent;
-        for c in text.chars() {
-            if c == '\n' {
-                continue;
-            }
-            let glyph = self.glyph_cache(c, px, bold);
-            let gx = pen + glyph.metrics.xmin as f32;
-            let gy = baseline - (glyph.metrics.ymin + glyph.metrics.height as i32) as f32;
-            blend_mask(
-                pixmap,
-                &glyph.bitmap,
-                glyph.metrics.width,
-                glyph.metrics.height,
-                gx,
-                gy,
-                color,
-                limit,
-                self.clip,
-            );
-            pen += glyph.metrics.advance_width;
-        }
-    }
-
     pub fn draw_text_baseline(
         &mut self,
         pixmap: &mut PixmapMut<'_>,
