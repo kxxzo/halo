@@ -131,6 +131,49 @@ impl Rect {
     }
 }
 
+/// Integer row spans covering a rounded rectangle for a wl_region. Only the
+/// curved corner bands are split per-row; the straight middle is one rect.
+/// Spans are conservative (they never include pixels outside the silhouette)
+/// so transparent corners stay click-through.
+pub fn rounded_region_spans(rect: Rect, radius: f32) -> Vec<(i32, i32, i32, i32)> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return Vec::new();
+    }
+    let r = radius.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
+    let y0 = rect.y.ceil() as i32;
+    let y1 = (rect.y + rect.h).floor() as i32;
+    let mut spans: Vec<(i32, i32, i32, i32)> = Vec::new();
+    for py in y0..y1 {
+        let cy = py as f32 + 0.5 - rect.y;
+        let dy = if cy < r {
+            r - cy
+        } else if cy > rect.h - r {
+            cy - (rect.h - r)
+        } else {
+            0.0
+        };
+        let inset = if dy > 0.0 {
+            r - (r * r - dy * dy).max(0.0).sqrt()
+        } else {
+            0.0
+        };
+        let left = (rect.x + inset - 0.001).ceil() as i32;
+        let right = (rect.x + rect.w - inset + 0.001).floor() as i32;
+        let w = right - left;
+        if w <= 0 {
+            continue;
+        }
+        if let Some(last) = spans.last_mut() {
+            if last.0 == left && last.2 == w && last.1 + last.3 == py {
+                last.3 += 1;
+                continue;
+            }
+        }
+        spans.push((left, py, w, 1));
+    }
+    spans
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Surface {
     None,
@@ -3747,6 +3790,29 @@ mod tests {
         let a = stagger_alpha(0.5, 0, 0.08);
         let b = stagger_alpha(0.5, 4, 0.08);
         assert!(b < a);
+    }
+
+    #[test]
+    fn rounded_region_excludes_transparent_corners() {
+        let pill = Rect::new(10.0, 20.0, 100.0, 60.0);
+        let spans = rounded_region_spans(pill, RADIUS);
+        assert!(!spans.is_empty());
+        let hits = |x: i32, y: i32| {
+            spans
+                .iter()
+                .any(|&(sx, sy, sw, sh)| x >= sx && x < sx + sw && y >= sy && y < sy + sh)
+        };
+        // Center is inside; the very corner pixel is outside the rounded shape.
+        assert!(hits(60, 50));
+        assert!(!hits(10, 20));
+        assert!(!hits(109, 20));
+        assert!(!hits(10, 79));
+        assert!(!hits(109, 79));
+        // Straight edges between the corner bands remain included.
+        assert!(hits(10, 50));
+        assert!(hits(109, 50));
+        assert!(hits(60, 20));
+        assert!(hits(60, 79));
     }
 
     #[test]

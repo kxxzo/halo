@@ -237,12 +237,11 @@ impl App {
             eprintln!("halo: input region {:.0},{:.0} {:.0}x{:.0}", pill.x, pill.y, pill.w, pill.h);
         }
         let region = self.compositor.wl_compositor().create_region(&self.qh, ());
-        region.add(
-            pill.x.round() as i32,
-            pill.y.round() as i32,
-            pill.w.round().max(1.0) as i32,
-            pill.h.round().max(1.0) as i32,
-        );
+        // Match the drawn rounded silhouette so the transparent corner pixels
+        // outside the island pass pointer input through to the windows below.
+        for (x, y, w, h) in crate::state::rounded_region_spans(pill, crate::state::RADIUS) {
+            region.add(x, y, w, h);
+        }
         self.layer().wl_surface().set_input_region(Some(&region));
         region.destroy();
     }
@@ -404,26 +403,23 @@ impl LayerShellHandler for App {
         _: u32,
     ) {
         const MAX_DIM: u32 = 8192;
-        let mut resized = false;
-        if configure.new_size.0 > 0 {
-            // A compositor-supplied size is untrusted input; clamp it so the
-            // SHM/GL resize paths cannot overflow or request absurd buffers.
-            let width = configure.new_size.0.min(MAX_DIM);
-            if width != self.width {
-                self.width = width;
-                resized = true;
+        // The layer is deliberately allocated at the configured maximum size
+        // for its whole lifetime; the island is drawn and animated inside this
+        // fixed buffer. Ignore compositor-suggested sizes (but still clamp them
+        // when logging) instead of resizing the layer mid-session.
+        let suggested = (
+            configure.new_size.0.min(MAX_DIM),
+            configure.new_size.1.min(MAX_DIM),
+        );
+        if (suggested.0 != 0 && suggested.0 != self.width)
+            || (suggested.1 != 0 && suggested.1 != self.height)
+        {
+            if std::env::var_os("HALO_DEBUG").is_some() {
+                eprintln!(
+                    "halo: ignoring configure size {}x{}, keeping fixed {}x{}",
+                    suggested.0, suggested.1, self.width, self.height
+                );
             }
-        }
-        if configure.new_size.1 > 0 {
-            let height = configure.new_size.1.min(MAX_DIM);
-            if height != self.height {
-                self.height = height;
-                resized = true;
-            }
-        }
-        if resized {
-            // A new buffer size invalidates the old damage/bounds history.
-            self.last_bounds = None;
         }
         let first = !self.configured;
         self.configured = true;
