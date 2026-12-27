@@ -694,20 +694,6 @@ impl<'a> Painter<'a> {
             );
         }
 
-        if let Some((rect, hovered)) = layout.notif_clear {
-            if hovered {
-                self.fill_rect(rect, 8.0, theme.hover().scale_alpha(alpha));
-            }
-            self.text_center(
-                "Clear all",
-                rect.x + rect.w / 2.0,
-                rect.y + rect.h / 2.0,
-                13.0,
-                theme.primary.scale_alpha(alpha),
-                true,
-            );
-        }
-
         // The pinned list is its own clip rectangle: QML's ListView is clipped
         // to `min(content, pinnedListHeight)` and its parent body clips at the
         // pill edge. Without this a partly visible card bleeds through the

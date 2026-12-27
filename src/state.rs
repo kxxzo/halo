@@ -84,9 +84,6 @@ pub const CARD_PAD: f32 = 12.0;
 pub const NOTIF_ICON: f32 = 18.0;
 /// App/time metadata line inside notification cards.
 pub const NOTIF_META_PX: f32 = 12.0;
-/// Height of the full notification list's "Clear all" row.
-pub const NOTIF_CLEAR_H: f32 = 26.0;
-pub const NOTIF_CLEAR_GAP: f32 = 4.0;
 /// Emoji grid cell and gap; row pitch matches ITEM_HEIGHT + ITEM_SPACING.
 pub const EMOJI_CELL: f32 = 48.0;
 pub const EMOJI_GAP: f32 = 8.0;
@@ -136,7 +133,6 @@ pub enum Action {
     TrayIcon(usize),
     Thumb,
     NotificationClose(u32),
-    NotificationClearAll,
     NotificationBody(u32),
     NotificationAttachment(u32),
     VolumeMute,
@@ -581,8 +577,6 @@ pub struct Layout {
     pub notif_reveal: f32,
     pub notif_compact: bool,
     pub notif_overflow: bool,
-    /// "Clear all" button in the full notification list (rect, hovered).
-    pub notif_clear: Option<(Rect, bool)>,
     pub control_morph: f32,
     pub volume: Option<VolumeLayout>,
     pub volume_reveal: f32,
@@ -992,16 +986,8 @@ impl Shell {
         self.surface != Surface::Notifications && self.closing != Some(Surface::Notifications)
     }
 
-    fn notif_clear_height(&self) -> f32 {
-        if self.notifications.is_empty() {
-            0.0
-        } else {
-            NOTIF_CLEAR_H + NOTIF_CLEAR_GAP
-        }
-    }
-
     fn pinned_height(&self) -> f32 {
-        self.bar_height() + self.notif_clear_height() + self.notif_area_height() + BOTTOM_INSET
+        self.bar_height() + self.notif_area_height() + BOTTOM_INSET
     }
 
     fn notif_area_height(&self) -> f32 {
@@ -2186,26 +2172,6 @@ impl Shell {
         } else if self.notifications.is_empty() {
             layout.notif_empty = true;
         } else {
-            let clear_h = self.notif_clear_height();
-            if clear_h > 0.0 {
-                let label_w = self.fonts.measure("Clear all", 13.0, true);
-                let btn_w = label_w + 24.0;
-                let btn = Rect::new(
-                    x + card_w - btn_w,
-                    y + (NOTIF_CLEAR_H - 24.0) / 2.0,
-                    btn_w,
-                    24.0,
-                );
-                let hovered = self.hover_action == Some(Action::NotificationClearAll);
-                layout.notif_clear = Some((btn, hovered));
-                if self.surface == Surface::Notifications {
-                    layout.hits.push(Hit {
-                        rect: btn,
-                        action: Action::NotificationClearAll,
-                    });
-                }
-                y += clear_h;
-            }
             let area = Rect::new(x, y, card_w, self.notif_area_height());
             let total = self.full_list_height();
             layout.notif_overflow = total > area.h + 1.0;
@@ -3144,11 +3110,6 @@ impl Shell {
                 Some(Action::NotificationClose(id)) => {
                     if let Some(n) = self.notif.clone() {
                         n.dismiss(id);
-                    }
-                }
-                Some(Action::NotificationClearAll) => {
-                    if let Some(n) = self.notif.clone() {
-                        n.clear();
                     }
                 }
                 Some(Action::NotificationAttachment(id)) => {
