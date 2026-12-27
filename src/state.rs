@@ -213,21 +213,7 @@ pub enum Drag {
     TextSelect,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct Tween {
-    pub from: f32,
-    pub to: f32,
-    pub current: f32,
-    pub start: Instant,
-    pub duration: f32,
-    /// Extra hold before a fade-in starts. Delayed tweens keep the container
-    /// animation independent from their content reveal and still retarget
-    /// cleanly from their current value when interrupted.
-    pub delay: f32,
-    pub linear: bool,
-}
-
-/// Material 3 standard easing: cubic-bezier(0.2, 0.0, 0.0, 1.0).
+/// Material 3 standard easing used by the launch splash reveal.
 fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
     let curve_x = |t: f32| {
@@ -261,6 +247,192 @@ fn m3_standard(t: f32) -> f32 {
     cubic_bezier(0.2, 0.0, 0.0, 1.0, t)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct SpringConfig {
+    pub damping: f32,
+    pub stiffness: f32,
+}
+
+pub const ISLAND_SPRING: SpringConfig = SpringConfig {
+    damping: 0.8,
+    stiffness: 380.0,
+};
+pub const SELECTION_SPRING: SpringConfig = SpringConfig {
+    damping: 0.6,
+    stiffness: 800.0,
+};
+pub const OPACITY_SPRING: SpringConfig = SpringConfig {
+    damping: 1.0,
+    stiffness: 1600.0,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Spring {
+    value: f32,
+    velocity: f32,
+    target: f32,
+    time: Instant,
+    delay_until: Option<Instant>,
+    config: SpringConfig,
+}
+
+impl Spring {
+    pub fn new(config: SpringConfig, value: f32) -> Self {
+        Self {
+            value,
+            velocity: 0.0,
+            target: value,
+            time: Instant::now(),
+            delay_until: None,
+            config,
+        }
+    }
+
+    pub fn island(value: f32) -> Self {
+        Self::new(ISLAND_SPRING, value)
+    }
+
+    pub fn selection(value: f32) -> Self {
+        Self::new(SELECTION_SPRING, value)
+    }
+
+    pub fn opacity(value: f32) -> Self {
+        Self::new(OPACITY_SPRING, value)
+    }
+
+    pub fn set(&mut self, target: f32, duration: f32, now: Instant) {
+        self.set_delayed(target, duration, 0.0, now);
+    }
+
+    /// Delay is kept for reveals so the container can lead and its content
+    /// can follow, while retargeting still preserves the spring velocity.
+    pub fn set_delayed(&mut self, target: f32, duration: f32, delay: f32, now: Instant) {
+        if !target.is_finite() {
+            return;
+        }
+        if (target - self.target).abs() < 0.0005 {
+            return;
+        }
+        if duration <= 0.0 {
+            self.jump(target);
+            return;
+        }
+        let (value, velocity) = self.eval(now);
+        self.value = value;
+        self.velocity = velocity;
+        self.time = now;
+        self.target = target;
+        self.delay_until = if delay > 0.0 {
+            Some(now + Duration::from_secs_f32(delay))
+        } else {
+            None
+        };
+    }
+
+    pub fn set_linear(&mut self, target: f32, duration: f32, now: Instant) {
+        self.set(target, duration, now);
+    }
+
+    pub fn jump(&mut self, target: f32) {
+        if !target.is_finite() {
+            return;
+        }
+        self.value = target;
+        self.velocity = 0.0;
+        self.target = target;
+        self.delay_until = None;
+        self.time = Instant::now();
+    }
+
+    fn eval(&self, now: Instant) -> (f32, f32) {
+        let elapsed = match self.delay_until {
+            Some(until) if now < until => return (self.value, 0.0),
+            Some(until) => {
+                let dt = now.duration_since(until).as_secs_f32();
+                if dt <= 0.0 {
+                    return (self.value, self.velocity);
+                }
+                dt
+            }
+            None => {
+                if now <= self.time {
+                    return (self.value, self.velocity);
+                }
+                now.duration_since(self.time).as_secs_f32()
+            }
+        };
+        let x0 = self.value - self.target;
+        let v0 = self.velocity;
+        let omega0 = self.config.stiffness.sqrt();
+        let zeta = self.config.damping;
+        if (zeta - 1.0).abs() < 1e-4 {
+            let e = (-omega0 * elapsed).exp();
+            let a = v0 + omega0 * x0;
+            let x = e * (x0 + a * elapsed);
+            let v = e * (v0 - omega0 * a * elapsed);
+            (self.target + x, v)
+        } else if zeta < 1.0 {
+            let omega_d = omega0 * (1.0 - zeta * zeta).max(1e-6).sqrt();
+            let e = (-zeta * omega0 * elapsed).exp();
+            let a = x0;
+            let b = (v0 + zeta * omega0 * x0) / omega_d;
+            let (sin, cos) = (omega_d * elapsed).sin_cos();
+            let x = e * (a * cos + b * sin);
+            let v = e
+                * (-zeta * omega0 * (a * cos + b * sin)
+                    + omega_d * (-a * sin + b * cos));
+            (self.target + x, v)
+        } else {
+            // Overdamped (not used by the current tokens, kept well-defined).
+            let root = omega0 * (zeta * zeta - 1.0).sqrt();
+            let r1 = -zeta * omega0 + root;
+            let r2 = -zeta * omega0 - root;
+            let c1 = (v0 - r2 * x0) / (r1 - r2);
+            let c2 = x0 - c1;
+            let e1 = (r1 * elapsed).exp();
+            let e2 = (r2 * elapsed).exp();
+            let x = c1 * e1 + c2 * e2;
+            let v = c1 * r1 * e1 + c2 * r2 * e2;
+            (self.target + x, v)
+        }
+    }
+
+    fn settled(value: f32, velocity: f32, target: f32) -> bool {
+        (value - target).abs() < 0.005 && velocity.abs() < 0.05
+    }
+
+    pub fn step(&mut self, now: Instant) {
+        let (value, velocity) = self.eval(now);
+        if Self::settled(value, velocity, self.target) {
+            self.value = self.target;
+            self.velocity = 0.0;
+            self.delay_until = None;
+            self.time = now;
+        } else {
+            self.value = value;
+            self.velocity = velocity;
+            self.time = now;
+            if self.delay_until.is_some_and(|until| now >= until) {
+                self.delay_until = None;
+            }
+        }
+    }
+
+    pub fn value(&self, now: Instant) -> f32 {
+        let (value, velocity) = self.eval(now);
+        if Self::settled(value, velocity, self.target) {
+            self.target
+        } else {
+            value
+        }
+    }
+
+    pub fn active(&self, now: Instant) -> bool {
+        let (value, velocity) = self.eval(now);
+        !Self::settled(value, velocity, self.target)
+    }
+}
+
 /// Alpha for item index in a fading list. The first row follows the reveal
 /// directly; later rows arrive a little behind it, and every row reaches 1.0
 /// when the reveal reaches 1.0.
@@ -269,165 +441,97 @@ fn stagger_alpha(reveal: f32, index: usize, step: f32) -> f32 {
     (reveal * (1.0 + shift) - shift).clamp(0.0, 1.0)
 }
 
-impl Tween {
-    pub fn new(value: f32) -> Self {
-        Self {
-            from: value,
-            to: value,
-            current: value,
-            start: Instant::now(),
-            duration: 0.0,
-            delay: 0.0,
-            linear: false,
-        }
-    }
-
-    pub fn set(&mut self, target: f32, duration: f32, now: Instant) {
-        self.set_delayed(target, duration, 0.0, now);
-    }
-
-    /// Like `set`, but holds the current value for `delay` seconds before
-    /// easing toward `target`. Used for content that should appear slightly
-    /// behind its growing container.
-    pub fn set_delayed(&mut self, target: f32, duration: f32, delay: f32, now: Instant) {
-        if !target.is_finite() {
-            return;
-        }
-        if (target - self.to).abs() < 0.001 {
-            return;
-        }
-        if duration <= 0.0 {
-            // Motion disabled: transitions are instant rather than leaving
-            // one frame at the previous value.
-            self.jump(target);
-            return;
-        }
-        self.from = self.value(now);
-        self.to = target;
-        self.start = now;
-        self.duration = duration;
-        self.delay = delay.max(0.0);
-        self.linear = false;
-    }
-
-    /// Slider ticks glide linearly (matching QML's NumberAnimation on
-    /// `shownProgress`), instead of the cubic-out used by surface morphs.
-    pub fn set_linear(&mut self, target: f32, duration: f32, now: Instant) {
-        if !target.is_finite() {
-            return;
-        }
-        if (target - self.to).abs() < 0.00005 {
-            return;
-        }
-        if duration <= 0.0 {
-            self.jump(target);
-            return;
-        }
-        self.from = self.value(now);
-        self.to = target;
-        self.start = now;
-        self.duration = duration;
-        self.delay = 0.0;
-        self.linear = true;
-    }
-
-    pub fn jump(&mut self, target: f32) {
-        if !target.is_finite() {
-            return;
-        }
-        self.from = target;
-        self.to = target;
-        self.current = target;
-        self.duration = 0.0;
-        self.delay = 0.0;
-        self.linear = false;
-    }
-
-    pub fn value(&self, now: Instant) -> f32 {
-        if self.duration <= 0.0 || now <= self.start {
-            return if now <= self.start { self.from } else { self.to };
-        }
-        let elapsed = (now - self.start).as_secs_f32() - self.delay;
-        if elapsed <= 0.0 {
-            return self.from;
-        }
-        let t = (elapsed / self.duration).clamp(0.0, 1.0);
-        let e = if self.linear { t } else { m3_standard(t) };
-        self.from + (self.to - self.from) * e
-    }
-
-    pub fn active(&self, now: Instant) -> bool {
-        self.duration > 0.0
-            && now < self.start + Duration::from_secs_f32(self.delay + self.duration)
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Anims {
-    pub width: Tween,
-    pub height: Tween,
-    pub date: Tween,
-    /// Gap between the date slot and the time. QML animates `Row.spacing`
-    /// together with the slot width, so the two labels never touch while the
-    /// date collapses on the way out of a wide state.
-    pub date_gap: Tween,
-    /// Fade for the date text. It only rises once the slot has room for the
-    /// whole date and drops quickly when the island collapses, so a partially
-    /// clipped date is never painted.
-    pub date_alpha: Tween,
-    pub workspaces: Tween,
+    pub width: Spring,
+    pub height: Spring,
+    pub date: Spring,
+    /// Gap between the date slot and the time, collapsing together with the
+    /// slot so the labels never touch.
+    pub date_gap: Spring,
+    /// Fade for the date text. Only rises once the slot fits the whole date.
+    pub date_alpha: Spring,
+    pub workspaces: Spring,
     /// Per-item width (active indicator pill width when focused, compact width
-    /// otherwise). Animating these individually lets the indicator glide
-    /// across the row as the neighbouring items shift with it.
-    pub ws_widths: [Tween; 5],
-    pub ws_active: [Tween; 5],
-    pub notif_reveal: Tween,
-    pub volume_reveal: Tween,
+    /// otherwise).
+    pub ws_widths: [Spring; 5],
+    pub ws_active: [Spring; 5],
+    pub notif_reveal: Spring,
+    pub volume_reveal: Spring,
     /// Shared-element morph between the launcher search input (0) and the
     /// hover volume slider (1).
-    pub control_morph: Tween,
-    pub media_reveal: Tween,
-    /// Fade for the media transport controls, delayed slightly behind the
-    /// panel reveal and removed faster than the panel on close.
-    pub media_controls: Tween,
-    /// Content reveals for list-style panels. The container (pill/field)
-    /// animates first; rows fade in behind it.
-    pub launcher_reveal: Tween,
-    pub tray_reveal: Tween,
-    pub hero: Tween,
-    pub hero_opacity: Tween,
-    pub osd: Tween,
-    pub volume: Tween,
-    pub media_progress: Tween,
+    pub control_morph: Spring,
+    pub media_reveal: Spring,
+    /// Fade for the media transport controls, delayed slightly behind the panel.
+    pub media_controls: Spring,
+    /// Content reveals for list-style panels.
+    pub launcher_reveal: Spring,
+    pub tray_reveal: Spring,
+    pub hero: Spring,
+    pub hero_opacity: Spring,
+    pub osd: Spring,
+    pub volume: Spring,
+    pub media_progress: Spring,
     /// Paused artwork desaturation/darkening, animated on play-state changes.
-    pub media_dim: Tween,
+    pub media_dim: Spring,
 }
 
 impl Anims {
     fn new() -> Self {
         Self {
-            width: Tween::new(0.0),
-            height: Tween::new(0.0),
-            date: Tween::new(0.0),
-            date_gap: Tween::new(0.0),
-            date_alpha: Tween::new(0.0),
-            workspaces: Tween::new(0.0),
-            ws_widths: [Tween::new(WS_WIDTH_IDLE); 5],
-            ws_active: [Tween::new(0.0); 5],
-            notif_reveal: Tween::new(0.0),
-            volume_reveal: Tween::new(0.0),
-            control_morph: Tween::new(1.0),
-            media_reveal: Tween::new(0.0),
-            media_controls: Tween::new(0.0),
-            launcher_reveal: Tween::new(0.0),
-            tray_reveal: Tween::new(0.0),
-            hero: Tween::new(0.0),
-            hero_opacity: Tween::new(0.0),
-            osd: Tween::new(0.0),
-            volume: Tween::new(0.0),
-            media_progress: Tween::new(0.0),
-            media_dim: Tween::new(0.0),
+            width: Spring::island(0.0),
+            height: Spring::island(0.0),
+            date: Spring::island(0.0),
+            date_gap: Spring::island(0.0),
+            date_alpha: Spring::opacity(0.0),
+            workspaces: Spring::selection(0.0),
+            ws_widths: [Spring::selection(WS_WIDTH_IDLE); 5],
+            ws_active: [Spring::selection(0.0); 5],
+            notif_reveal: Spring::opacity(0.0),
+            volume_reveal: Spring::opacity(0.0),
+            control_morph: Spring::island(1.0),
+            media_reveal: Spring::opacity(0.0),
+            media_controls: Spring::opacity(0.0),
+            launcher_reveal: Spring::opacity(0.0),
+            tray_reveal: Spring::opacity(0.0),
+            hero: Spring::island(0.0),
+            hero_opacity: Spring::opacity(0.0),
+            osd: Spring::opacity(0.0),
+            volume: Spring::selection(0.0),
+            media_progress: Spring::selection(0.0),
+            media_dim: Spring::opacity(0.0),
         }
+    }
+
+    /// Materialize every spring at `now`. Called once per frame before layout
+    /// queries so velocity is retained across retargets and integration is
+    /// driven by compositor frame callbacks.
+    fn step(&mut self, now: Instant) {
+        self.width.step(now);
+        self.height.step(now);
+        self.date.step(now);
+        self.date_gap.step(now);
+        self.date_alpha.step(now);
+        self.workspaces.step(now);
+        for t in self.ws_widths.iter_mut() {
+            t.step(now);
+        }
+        for t in self.ws_active.iter_mut() {
+            t.step(now);
+        }
+        self.notif_reveal.step(now);
+        self.volume_reveal.step(now);
+        self.control_morph.step(now);
+        self.media_reveal.step(now);
+        self.media_controls.step(now);
+        self.launcher_reveal.step(now);
+        self.tray_reveal.step(now);
+        self.hero.step(now);
+        self.hero_opacity.step(now);
+        self.osd.step(now);
+        self.volume.step(now);
+        self.media_progress.step(now);
+        self.media_dim.step(now);
     }
 
     fn active(&self, now: Instant) -> bool {
@@ -1773,6 +1877,7 @@ impl Shell {
     }
 
     pub fn tick(&mut self, now: Instant) -> bool {
+        self.anims.step(now);
         let was_dirty = self.dirty;
         self.dirty = false;
         let animating = self.anims.active(now);
@@ -3611,11 +3716,11 @@ impl Shell {
         }
         let target = self.media_fraction();
         if self.drag != Drag::None || !same_track {
-            let changed = (target - self.anims.media_progress.to).abs() > 0.00005;
+            let changed = (target - self.anims.media_progress.target).abs() > 0.00005;
             self.anims.media_progress.jump(target);
             changed
         } else {
-            let delta = target - self.anims.media_progress.to;
+            let delta = target - self.anims.media_progress.target;
             if delta.abs() < 0.00005 {
                 false
             } else if delta.abs() < 0.02 {
@@ -3715,59 +3820,73 @@ mod tests {
     use super::*;
 
     #[test]
-    fn m3_easing_endpoints_and_monotonic() {
-        assert!((m3_standard(0.0)).abs() < 1e-4);
-        assert!((m3_standard(1.0) - 1.0).abs() < 1e-4);
-        let mut prev = 0.0;
-        for i in 1..=20 {
-            let v = m3_standard(i as f32 / 20.0);
-            assert!(v + 1e-4 >= prev, "easing went backwards at {i}: {v} < {prev}");
-            assert!((0.0..=1.0).contains(&v));
-            prev = v;
+    fn spring_configs_match_animation_groups() {
+        assert_eq!(ISLAND_SPRING.damping, 0.8);
+        assert_eq!(ISLAND_SPRING.stiffness, 380.0);
+        assert_eq!(SELECTION_SPRING.damping, 0.6);
+        assert_eq!(SELECTION_SPRING.stiffness, 800.0);
+        assert_eq!(OPACITY_SPRING.damping, 1.0);
+        assert_eq!(OPACITY_SPRING.stiffness, 1600.0);
+    }
+
+    #[test]
+    fn spring_is_frame_rate_independent() {
+        let now = Instant::now();
+        let mut a = Spring::island(0.0);
+        a.set(100.0, 0.24, now);
+        let v_a = a.value(now + Duration::from_millis(50));
+        let mut b = Spring::island(0.0);
+        b.set(100.0, 0.24, now);
+        for i in 1..=30 {
+            b.step(now + Duration::from_millis(i * 5) / 3);
         }
+        let v_b = b.value(now + Duration::from_millis(50));
+        assert!((v_a - v_b).abs() < 0.05, "{v_a} vs {v_b}");
+        assert!(a.active(now + Duration::from_millis(50)));
     }
 
     #[test]
-    fn tween_rejects_non_finite() {
+    fn spring_retarget_preserves_velocity() {
         let now = Instant::now();
-        let mut t = Tween::new(0.0);
-        t.set(f32::NAN, 100.0, now);
-        t.set(f32::INFINITY, 100.0, now);
-        t.jump(f32::NAN);
-        assert_eq!(t.value(now + Duration::from_millis(50)), 0.0);
-        t.set(10.0, 100.0, now);
-        assert!(t.value(now + Duration::from_millis(50)) > 0.0);
+        let mut s = Spring::island(0.0);
+        s.set(100.0, 0.24, now);
+        let mid_t = now + Duration::from_millis(40);
+        s.step(mid_t);
+        let mid = s.value(mid_t);
+        assert!(mid > 0.0 && mid < 100.0);
+        // Reversing target must carry the upward momentum for at least a moment.
+        s.set(0.0, 0.24, mid_t);
+        assert!((s.value(mid_t) - mid).abs() < 0.05);
+        let shortly = s.value(mid_t + Duration::from_millis(2));
+        assert!(shortly > mid, "expected velocity to carry past retarget: {shortly} <= {mid}");
     }
 
     #[test]
-    fn tween_delay_and_interruption_stay_continuous() {
+    fn spring_delay_and_jump() {
         let now = Instant::now();
-        let mut t = Tween::new(0.0);
-        t.set_delayed(1.0, 0.2, 0.1, now);
-        assert_eq!(t.value(now + Duration::from_millis(50)), 0.0);
-        assert!(t.value(now + Duration::from_millis(200)) > 0.0);
-        assert!(t.active(now + Duration::from_millis(250)));
-        assert!((t.value(now + Duration::from_millis(350)) - 1.0).abs() < 1e-4);
-
-        // Reversing mid-flight must start from the current value.
-        let mut u = Tween::new(0.0);
-        u.set(1.0, 0.24, now);
-        let mid = u.value(now + Duration::from_millis(80));
-        assert!(mid > 0.0 && mid < 1.0);
-        let at = now + Duration::from_millis(80);
-        u.set_delayed(0.0, 0.09, 0.0, at);
-        assert!((u.value(at) - mid).abs() < 1e-4);
-        assert!(u.value(at + Duration::from_millis(45)) < mid);
-        assert!(u.value(at + Duration::from_millis(45)) > 0.0);
+        let mut s = Spring::opacity(0.0);
+        s.set_delayed(1.0, 0.2, 0.1, now);
+        assert_eq!(s.value(now + Duration::from_millis(50)), 0.0);
+        assert!(s.value(now + Duration::from_millis(200)) > 0.0);
+        assert!(s.active(now + Duration::from_millis(250)));
+        let mut j = Spring::island(0.0);
+        j.jump(50.0);
+        assert_eq!(j.value(now + Duration::from_millis(100)), 50.0);
+        assert!(!j.active(now + Duration::from_millis(100)));
+        let mut bad = Spring::island(0.0);
+        bad.set(f32::NAN, 100.0, now);
+        bad.set(f32::INFINITY, 100.0, now);
+        bad.jump(f32::NAN);
+        assert_eq!(bad.value(now + Duration::from_millis(50)), 0.0);
     }
 
     #[test]
-    fn tween_zero_duration_jumps() {
+    fn spring_zero_duration_jumps() {
         let now = Instant::now();
-        let mut t = Tween::new(0.0);
-        t.set(1.0, 0.0, now);
-        assert_eq!(t.value(now), 1.0);
-        assert!(!t.active(now));
+        let mut s = Spring::island(0.0);
+        s.set(1.0, 0.0, now);
+        assert_eq!(s.value(now), 1.0);
+        assert!(!s.active(now));
     }
 
     #[test]
