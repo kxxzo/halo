@@ -656,6 +656,8 @@ pub struct RowLayout {
     pub delete: Option<Rect>,
     pub delete_hover: bool,
     pub alpha: f32,
+    /// Vertical slide-in offset used when a surviving row moves after a filter change.
+    pub slide_y: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -684,6 +686,8 @@ pub struct LauncherLayout {
     pub emoji_name: Option<(String, Rect)>,
     pub list_rect: Rect,
     pub rows: Vec<RowLayout>,
+    /// Previous result rows fading out during a filter/view transition.
+    pub outgoing_rows: Vec<RowLayout>,
     pub emoji_grid: Vec<EmojiCellLayout>,
     pub scroll_thumb: Option<Rect>,
     pub empty_hint: Option<(String, Rect)>,
@@ -849,6 +853,10 @@ pub struct Shell {
     pub last_minute: i64,
     pub art_ratio: f32,
     pub art_path: String,
+    last_row_sig: String,
+    last_rows: Vec<RowLayout>,
+    outgoing_rows: Vec<RowLayout>,
+    row_transition_at: Option<Instant>,
     /// True when the previous tick had tweens running, so the first tick
     /// after they finish paints one final exact-target frame.
     was_animating: bool,
@@ -1004,6 +1012,10 @@ impl Shell {
             last_minute: 0,
             art_ratio: 1.0,
             art_path: String::new(),
+            last_row_sig: String::new(),
+            last_rows: Vec::new(),
+            outgoing_rows: Vec::new(),
+            row_transition_at: None,
             was_animating: false,
             dirty: true,
         };
@@ -1813,6 +1825,10 @@ impl Shell {
             self.tray_anchor = 0.0;
         }
         if surface == Surface::Launcher {
+            self.last_row_sig.clear();
+            self.last_rows.clear();
+            self.outgoing_rows.clear();
+            self.row_transition_at = None;
             if !from_hover {
                 // Opening from idle/pinned panels has no volume control to
                 // morph from; start with the search field already in place.
@@ -1885,7 +1901,7 @@ impl Shell {
         self.anims.step(now);
         let was_dirty = self.dirty;
         self.dirty = false;
-        let animating = self.anims.active(now);
+        let animating = self.anims.active(now) || self.row_transition_at.is_some();
         let settling = self.was_animating && !animating;
 
         // Qt's HoverHandler on the pill updates as the pill's geometry changes;
@@ -2118,6 +2134,7 @@ impl Shell {
         let redraw = was_dirty
             || self.dirty
             || self.anims.active(now)
+            || self.row_transition_at.is_some()
             || self.closing.is_some()
             || self.menu_close_at.is_some()
             || self.osd.is_some()
@@ -2956,8 +2973,68 @@ impl Shell {
                         delete,
                         delete_hover: self.hover_action == Some(Action::LauncherDelete(i)),
                         alpha: stagger_alpha(reveal, i, 0.06),
+                        slide_y: 0.0,
                     });
                 }
+            }
+        }
+        // Detect a view/filter result change and start the content transition
+        // immediately (same frame the launcher resize target updates). The
+        // previous rows fade out while new rows fade in; rows that survive the
+        // filter slide from their old position to the new one.
+        let sig = format!(
+            "{:?}|{}|{}",
+            mode,
+            rows.iter()
+                .map(|r| format!("{}:{}", r.name, r.generic))
+                .collect::<Vec<_>>()
+                .join("\x1f"),
+            emoji_grid
+                .iter()
+                .map(|c| c.emoji.as_str())
+                .collect::<Vec<_>>()
+                .join("\x1f")
+        );
+        if self.surface == Surface::Launcher
+            && !self.last_row_sig.is_empty()
+            && sig != self.last_row_sig
+            && !self.last_rows.is_empty()
+        {
+            self.outgoing_rows = std::mem::take(&mut self.last_rows);
+            self.row_transition_at = Some(now);
+        }
+        self.last_row_sig = sig;
+        self.last_rows = rows.clone();
+        let mut outgoing_rows = Vec::new();
+        let transition = self
+            .row_transition_at
+            .map(|at| {
+                let t = (now.duration_since(at).as_secs_f32() / 0.20).clamp(0.0, 1.0);
+                m3_standard(t)
+            })
+            .unwrap_or(1.0);
+        if transition >= 0.999 {
+            self.outgoing_rows.clear();
+            self.row_transition_at = None;
+        } else {
+            for mut old in self.outgoing_rows.clone() {
+                old.alpha *= 1.0 - transition;
+                if old.alpha > 0.001 {
+                    outgoing_rows.push(old);
+                }
+            }
+            for row in rows.iter_mut() {
+                row.alpha *= transition;
+                if let Some(old) = self
+                    .outgoing_rows
+                    .iter()
+                    .find(|o| o.name == row.name && o.generic == row.generic)
+                {
+                    row.slide_y = (old.rect.y - row.rect.y) * (1.0 - transition);
+                }
+            }
+            for cell in emoji_grid.iter_mut() {
+                cell.alpha *= transition;
             }
         }
         let scroll_thumb = if active && self.launcher.show_list() {
@@ -3054,6 +3131,7 @@ impl Shell {
             emoji_name,
             list_rect: list,
             rows,
+            outgoing_rows,
             emoji_grid,
             scroll_thumb,
             empty_hint,

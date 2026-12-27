@@ -1170,6 +1170,11 @@ impl<'a> Painter<'a> {
             let saved = self.clip;
             if let Some(list_clip) = self.clip_to(launcher.list_rect) {
                 self.set_clip(Some(list_clip));
+                for row in &launcher.outgoing_rows {
+                    if row.alpha > 0.001 {
+                        self.draw_launcher_row(row, row.alpha);
+                    }
+                }
                 for row in &launcher.rows {
                     if row.alpha > 0.001 {
                         self.draw_launcher_row(row, row.alpha);
@@ -1365,9 +1370,11 @@ impl<'a> Painter<'a> {
             return;
         }
         let theme = self.theme;
-        let rect = row.rect;
+        let mut rect = row.rect;
+        rect.y += row.slide_y;
+        let mut icon_rect = row.icon_rect;
+        icon_rect.y += row.slide_y;
         self.list_row_chrome(rect, RADIUS, INSET, row.selected, row.hovered, alpha);
-        let icon_rect = row.icon_rect;
         let mut drew = false;
         if let Some(icon) = &row.icon {
             let target = if row.image { 112 } else { 28 };
