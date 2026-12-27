@@ -805,36 +805,37 @@ impl<'a> Painter<'a> {
         }
         let title_x = rect.x + pad + NOTIF_ICON + 8.0;
         let title_w = (rect.w - CLOSE_ZONE - 2.0 * pad - NOTIF_ICON - 8.0).max(20.0);
+        let time_w = card
+            .time
+            .as_deref()
+            .map(|time| self.fonts.measure(time, NOTIF_META_PX, false))
+            .unwrap_or(0.0);
+        let time_gap = if card.time.is_some() { 8.0 } else { 0.0 };
+        let title_text_w = (title_w - time_w - time_gap).max(20.0);
         self.text_clipped(
             &card.summary,
             title_x,
             rect.y + pad + (title_h - self.fonts.line_height(NOTIF_TITLE_PX, true)) / 2.0,
-            title_w,
+            title_text_w,
             NOTIF_TITLE_PX,
             theme.on_surface.scale_alpha(alpha),
             true,
         );
-
-        let attach = card.attachment_rect;
-        let meta_h = if card.meta.is_some() {
-            self.fonts.line_height(NOTIF_META_PX, false).max(14.0) + 2.0
-        } else {
-            0.0
-        };
-        let meta_y = rect.y + pad + title_h + 4.0;
-        if let Some(meta) = &card.meta {
-            self.text_clipped(
-                meta,
-                title_x,
-                meta_y,
-                title_w,
+        if let Some(time) = &card.time {
+            let time_h = self.fonts.line_height(NOTIF_META_PX, false);
+            self.text_right(
+                time,
+                title_x + title_w,
+                rect.y + pad + (title_h - time_h) / 2.0,
                 NOTIF_META_PX,
                 theme.on_surface_variant.scale_alpha(alpha),
                 false,
             );
         }
+
+        let attach = card.attachment_rect;
         let body_x = title_x;
-        let body_y = meta_y + meta_h;
+        let body_y = rect.y + pad + title_h + 4.0;
         let line_h = self.fonts.line_height(NOTIF_BODY_PX, false);
         for (i, line) in card.body_lines.iter().enumerate() {
             self.text(

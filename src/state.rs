@@ -82,7 +82,7 @@ pub const TRAY_MENU_PAD: f32 = 6.0;
 pub const TRAY_MENU_ROW_GAP: f32 = 4.0;
 pub const CARD_PAD: f32 = 12.0;
 pub const NOTIF_ICON: f32 = 18.0;
-/// App/time metadata line inside notification cards.
+/// Timestamp shown at the right edge of a notification title row.
 pub const NOTIF_META_PX: f32 = 12.0;
 /// Emoji grid cell and gap; row pitch matches ITEM_HEIGHT + ITEM_SPACING.
 pub const EMOJI_CELL: f32 = 48.0;
@@ -423,8 +423,8 @@ pub struct CardLayout {
     pub attachment: Option<ImageRef>,
     pub attachment_rect: Option<Rect>,
     pub close_hover: bool,
-    /// Optional "app · time" metadata line.
-    pub meta: Option<String>,
+    /// Optional receive time shown at the right of the title row.
+    pub time: Option<String>,
     /// Body lines wrapped for this card's width, cached so each animation
     /// frame does not re-run word wrapping in layout and again in paint.
     pub body_lines: Arc<Vec<String>>,
@@ -1245,22 +1245,12 @@ impl Shell {
         (self.target_width(), self.target_height())
     }
 
-    fn notif_meta(&self, n: &Notification) -> Option<String> {
-        let app = n.app_name.trim();
+    fn notif_time(&self, n: &Notification) -> Option<String> {
         let time = crate::notifications::format_received_time(n.received_at, "");
-        match (app.is_empty(), time.is_empty()) {
-            (true, true) => None,
-            (true, false) => Some(time),
-            (false, true) => Some(app.to_string()),
-            (false, false) => Some(format!("{app} · {time}")),
-        }
-    }
-
-    fn notif_meta_height(&self, n: &Notification) -> f32 {
-        if self.notif_meta(n).is_some() {
-            self.fonts.line_height(NOTIF_META_PX, false).max(14.0) + 2.0
+        if time.is_empty() {
+            None
         } else {
-            0.0
+            Some(time)
         }
     }
 
@@ -1300,7 +1290,7 @@ impl Shell {
             self.notif_wrap(n, body_w, cap).len() as f32 * line_h
         };
         let row_h = lines.max(attachment.map(|(_, h)| h).unwrap_or(0.0));
-        CARD_PAD + title_h + 4.0 + self.notif_meta_height(n) + row_h + CARD_PAD
+        CARD_PAD + title_h + 4.0 + row_h + CARD_PAD
     }
 
     fn attachment_size(&self, n: &Notification, compact: bool) -> Option<(f32, f32)> {
@@ -2196,14 +2186,13 @@ impl Shell {
     }
 
     fn card(&self, n: &Notification, rect: Rect, compact: bool) -> CardLayout {
-        let meta = self.notif_meta(n);
-        let meta_h = self.notif_meta_height(n);
+        let time = self.notif_time(n);
         let title_h = self.fonts.line_height(NOTIF_TITLE_PX, true).max(18.0);
         let attachment = if n.attachment.is_some() {
             self.attachment_size(n, compact).map(|(w, h)| {
                 Rect::new(
                     rect.right() - CARD_PAD - CLOSE_ZONE - w,
-                    rect.y + CARD_PAD + title_h + 4.0 + meta_h,
+                    rect.y + CARD_PAD + title_h + 4.0,
                     w,
                     h,
                 )
@@ -2226,7 +2215,7 @@ impl Shell {
             attachment: n.attachment.clone(),
             attachment_rect: attachment,
             close_hover,
-            meta,
+            time,
             body_lines,
         }
     }
