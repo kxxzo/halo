@@ -216,7 +216,7 @@ impl Theme {
         };
 
         self.on_surface = self.fg;
-        self.on_surface_variant = hsl_to_rgba(hue, 0.14, if light { 0.36 } else { 0.76 });
+        self.on_surface_variant = hsl_to_rgba(hue, 0.14, if light { 0.28 } else { 0.84 });
 
         self.primary = hsl_to_rgba(hue, p_sat, if light { 0.38 } else { 0.77 });
         self.on_primary = hsl_to_rgba(hue, p_sat * 0.75, if light { 0.99 } else { 0.14 });

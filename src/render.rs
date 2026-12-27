@@ -461,12 +461,12 @@ impl<'a> Painter<'a> {
         let inactive = if enabled {
             theme.surface_container_highest
         } else {
-            theme.surface_container_highest.scale_alpha(0.38)
+            theme.surface_container_highest.scale_alpha(0.55)
         };
         let active = if enabled {
             theme.primary
         } else {
-            theme.on_surface.scale_alpha(0.38)
+            theme.on_surface.scale_alpha(0.55)
         };
         self.fill_rect(
             Rect::new(track.x, cy - h / 2.0, track.w, h),
@@ -845,6 +845,27 @@ impl<'a> Painter<'a> {
         images::composite_fade(&mut self.pix, tmp, x0, y0, area.y, area.h, 0.40);
     }
 
+    /// Shared list-row surface: selected/focused rows use the M3 secondary
+    /// container, hovered rows the subtle overlay. The radius is derived
+    /// concentrically from the parent surface and the row inset so nested
+    /// corners stay parallel.
+    fn list_row_chrome(
+        &mut self,
+        rect: Rect,
+        outer_radius: f32,
+        inset: f32,
+        selected: bool,
+        hovered: bool,
+        alpha: f32,
+    ) {
+        let radius = (outer_radius - inset).max(0.0);
+        if selected {
+            self.fill_rect(rect, radius, self.theme.secondary_container.scale_alpha(alpha));
+        } else if hovered {
+            self.fill_rect(rect, radius, self.theme.hover().scale_alpha(alpha));
+        }
+    }
+
     fn draw_card(&mut self, card: &CardLayout, alpha: f32) {
         let theme = self.theme;
         let rect = card.rect;
@@ -1115,7 +1136,7 @@ impl<'a> Painter<'a> {
                 let color = if control.enabled {
                     theme.on_surface
                 } else {
-                    theme.on_surface.scale_alpha(0.38)
+                    theme.on_surface.scale_alpha(0.55)
                 };
                 self.glyph(
                     &control.glyph,
@@ -1345,15 +1366,7 @@ impl<'a> Painter<'a> {
         }
         let theme = self.theme;
         let rect = row.rect;
-        if row.selected {
-            self.fill_rect(
-                rect,
-                CARD_RADIUS,
-                theme.secondary_container.scale_alpha(alpha),
-            );
-        } else if row.hovered {
-            self.fill_rect(rect, CARD_RADIUS, theme.hover().scale_alpha(alpha));
-        }
+        self.list_row_chrome(rect, RADIUS, INSET, row.selected, row.hovered, alpha);
         let icon_rect = row.icon_rect;
         let mut drew = false;
         if let Some(icon) = &row.icon {
@@ -1509,7 +1522,7 @@ impl<'a> Painter<'a> {
                     (row.rect.w - 8.0).max(1.0),
                     row.rect.h,
                 );
-                self.fill_rect(r, 8.0, theme.hover().scale_alpha(alpha));
+                self.list_row_chrome(r, CARD_RADIUS, 4.0, false, true, alpha);
             }
             let indent = row.depth as f32 * 12.0;
             let lead = Rect::new(
@@ -1560,7 +1573,7 @@ impl<'a> Painter<'a> {
                 (if row.enabled {
                     theme.on_surface
                 } else {
-                    theme.on_surface.scale_alpha(0.38)
+                    theme.on_surface.scale_alpha(0.55)
                 })
                 .scale_alpha(alpha),
                 true,
