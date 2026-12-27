@@ -323,7 +323,12 @@ impl FontSet {
         cy: f32,
         px: f32,
         color: Rgba,
+        alpha: f32,
     ) {
+        let alpha = alpha.clamp(0.0, 1.0);
+        if alpha <= 0.001 {
+            return;
+        }
         let chars: Vec<char> = text
             .chars()
             .filter(|c| *c != '\u{fe0f}' && *c != '\u{200d}' && *c != '\u{fe0e}')
@@ -348,13 +353,14 @@ impl FontSet {
                     x,
                     y,
                     clip,
+                    alpha,
                 );
                 drew = true;
             }
             pen += advance;
         }
         if !drew {
-            self.draw_text_center(pixmap, text, cx, cy, px, color, true);
+            self.draw_text_center(pixmap, text, cx, cy, px, color.scale_alpha(alpha), true);
         }
     }
 
@@ -603,39 +609,66 @@ impl FontSet {
         let mut out: Vec<String> = Vec::new();
         let mut truncated = false;
         'paragraphs: for paragraph in text.lines() {
+            let words: Vec<&str> = paragraph.split_whitespace().collect();
+            if words.is_empty() {
+                continue;
+            }
+            if out.len() >= max_lines {
+                truncated = true;
+                break;
+            }
             let mut line = String::new();
-            for word in paragraph.split_whitespace() {
-                let candidate = if line.is_empty() {
-                    word.to_string()
-                } else {
-                    format!("{line} {word}")
-                };
-                if self.measure(&candidate, px, bold) <= max_width {
-                    line = candidate;
-                    continue;
-                }
+            let mut i = 0;
+            while i < words.len() {
+                let word = words[i];
                 if line.is_empty() {
-                    // A single word wider than the box: hard-break it.
-                    if out.len() + 1 >= max_lines {
-                        truncated = true;
-                        break 'paragraphs;
+                    if self.measure(word, px, bold) <= max_width {
+                        line = word.to_string();
+                        i += 1;
+                    } else {
+                        // A single word wider than the box: hard-break it.
+                        out.push(self.ellipsize(word, max_width, px, bold));
+                        i += 1;
+                        if out.len() >= max_lines {
+                            truncated = i < words.len();
+                            break;
+                        }
                     }
-                    out.push(self.ellipsize(word, max_width, px, bold));
                 } else {
-                    out.push(line);
-                    if out.len() >= max_lines {
-                        truncated = true;
-                        break 'paragraphs;
+                    let candidate = format!("{line} {word}");
+                    if self.measure(&candidate, px, bold) <= max_width {
+                        line = candidate;
+                        i += 1;
+                    } else {
+                        out.push(std::mem::take(&mut line));
+                        if out.len() >= max_lines {
+                            truncated = true;
+                            break;
+                        }
                     }
-                    line = word.to_string();
                 }
             }
-            if !line.is_empty() && out.len() < max_lines {
+            if truncated {
+                break 'paragraphs;
+            }
+            if !line.is_empty() {
+                if out.len() >= max_lines {
+                    truncated = true;
+                    break 'paragraphs;
+                }
                 out.push(line);
+            }
+            if out.len() >= max_lines {
+                // Only call it truncated if another non-empty paragraph follows;
+                // the next iteration checks that before dropping content.
+                continue;
             }
         }
         if truncated {
             if let Some(last) = out.last_mut() {
+                if !last.ends_with('…') {
+                    last.push('…');
+                }
                 *last = self.ellipsize(last, max_width, px, bold);
             }
         }
@@ -653,6 +686,7 @@ fn blend_rgba(
     x: f32,
     y: f32,
     clip: Clip,
+    alpha: f32,
 ) {
     if width == 0 || height == 0 {
         return;
@@ -683,7 +717,7 @@ fn blend_rgba(
     for sy in (y_lo - py0) as u32..(y_hi - py0) as u32 {
         for sx in (x_lo - px0) as u32..(x_hi - px0) as u32 {
             let si = ((sy * width + sx) * 4) as usize;
-            let a = data[si + 3] as u32;
+            let a = ((data[si + 3] as u32 * (alpha * 255.0).round() as u32 + 127) / 255).min(255);
             if a == 0 {
                 continue;
             }

@@ -49,7 +49,31 @@ pub struct Notification {
     /// URL to open when the attachment is clicked. Local files leave this
     /// empty and are opened from their path instead.
     pub open_target: Option<String>,
+    /// Halo receive time in Unix milliseconds. The freedesktop notification
+    /// protocol has no sender-provided timestamp, so this is the earliest
+    /// available time (0 for entries without one).
+    pub received_at: i64,
     expiry_token: u64,
+}
+
+/// Format a stored Unix-millisecond timestamp in local time. Same-day values
+/// show time only; older values include the date. Returns an empty string for
+/// an invalid timestamp so callers can omit the field entirely.
+pub fn format_received_time(ms: i64, prefix: &str) -> String {
+    use chrono::TimeZone;
+    if ms <= 0 {
+        return String::new();
+    }
+    let Some(dt) = chrono::Local.timestamp_millis_opt(ms).single() else {
+        return String::new();
+    };
+    let now = chrono::Local::now();
+    let fmt = if dt.date_naive() == now.date_naive() {
+        "%H:%M"
+    } else {
+        "%d %b %H:%M"
+    };
+    format!("{}{}", prefix, dt.format(fmt))
 }
 
 pub struct NotifShared {
@@ -581,6 +605,10 @@ impl NotificationService {
         } else {
             0
         };
+        let received_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
         let notification = Notification {
             id,
             app_name,
@@ -594,6 +622,7 @@ impl NotificationService {
             urgency: hint_u8(&hints, "urgency").unwrap_or(1),
             attachment_dims,
             open_target,
+            received_at,
             expiry_token,
         };
 

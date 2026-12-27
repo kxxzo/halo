@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::notifications::format_received_time;
 
 const MAX_QUERY_BYTES: usize = 8192;
 const MAX_EVAL_BYTES: usize = 512;
@@ -65,6 +66,8 @@ pub struct Entry {
     pub glyph: String,
     pub value: String,
     pub app_index: Option<usize>,
+    /// Index into `Launcher::clipboard` for clipboard rows.
+    pub clipboard_index: Option<usize>,
     pub enter: Option<Mode>,
 }
 
@@ -81,17 +84,92 @@ pub struct EmojiEntry {
     pub keywords: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Clipboard history entry. `copied_at` is Unix milliseconds; legacy entries
+/// loaded from older versions deserialize with `None` and omit copy time until
+/// they are copied again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum ClipboardItem {
-    Text(String),
+    Text {
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        copied_at: Option<i64>,
+    },
     Image {
         image: String,
         mime: String,
         width: u32,
         height: u32,
         bytes: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        copied_at: Option<i64>,
     },
+}
+
+impl<'de> Deserialize<'de> for ClipboardItem {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value {
+            serde_json::Value::String(text) => Ok(ClipboardItem::Text {
+                text,
+                copied_at: None,
+            }),
+            serde_json::Value::Object(map) => {
+                let copied_at = map.get("copied_at").and_then(|v| v.as_i64());
+                if let Some(image) = map.get("image").and_then(|v| v.as_str()) {
+                    let mime = map
+                        .get("mime")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("image/png")
+                        .to_string();
+                    let width = map.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    let height = map.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    let bytes = map.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                    Ok(ClipboardItem::Image {
+                        image: image.to_string(),
+                        mime,
+                        width,
+                        height,
+                        bytes,
+                        copied_at,
+                    })
+                } else if let Some(text) = map.get("text").and_then(|v| v.as_str()) {
+                    Ok(ClipboardItem::Text {
+                        text: text.to_string(),
+                        copied_at,
+                    })
+                } else {
+                    Err(serde::de::Error::custom("invalid clipboard item"))
+                }
+            }
+            _ => Err(serde::de::Error::custom("invalid clipboard item")),
+        }
+    }
+}
+
+impl ClipboardItem {
+    fn same_content(&self, other: &ClipboardItem) -> bool {
+        match (self, other) {
+            (ClipboardItem::Text { text: a, .. }, ClipboardItem::Text { text: b, .. }) => a == b,
+            (
+                ClipboardItem::Image { image: a, .. },
+                ClipboardItem::Image { image: b, .. },
+            ) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// Short local-time suffix for clipboard rows. Legacy entries without a
+/// recorded copy time return an empty string.
+pub fn copy_time_suffix(copied_at: Option<i64>) -> String {
+    let Some(ms) = copied_at else {
+        return String::new();
+    };
+    format!(" · {}", format_received_time(ms, "copied "))
 }
 
 pub struct LaunchSplash {
@@ -113,6 +191,9 @@ pub struct Launcher {
     pub selected: usize,
     pub scroll: f32,
     pub calc_value: String,
+    /// False while the current calculator expression is incomplete/invalid;
+    /// `calc_value` keeps the last valid result for a dimmed preview.
+    pub calc_valid: bool,
     pub pending_action: Option<EntryKind>,
     pub splash: Option<LaunchSplash>,
     pub frecency: HashMap<String, Frecency>,
@@ -136,6 +217,7 @@ impl Launcher {
             selected: 0,
             scroll: 0.0,
             calc_value: String::new(),
+            calc_valid: true,
             pending_action: None,
             splash: None,
             frecency: HashMap::new(),
@@ -200,8 +282,9 @@ impl Launcher {
                 width,
                 height,
                 bytes: data.len() as u64,
+                copied_at: Some(now_ms()),
             };
-            self.clipboard.retain(|entry| entry != &item);
+            self.clipboard.retain(|entry| !entry.same_content(&item));
             self.clipboard.insert(0, item);
             self.clipboard.truncate(50);
             save_clipboard(&self.clipboard);
@@ -226,8 +309,11 @@ impl Launcher {
                 .unwrap_or(text.len());
             text.truncate(end);
         }
-        let item = ClipboardItem::Text(text);
-        self.clipboard.retain(|entry| entry != &item);
+        let item = ClipboardItem::Text {
+            text,
+            copied_at: Some(now_ms()),
+        };
+        self.clipboard.retain(|entry| !entry.same_content(&item));
         self.clipboard.insert(0, item);
         self.clipboard.truncate(50);
         save_clipboard(&self.clipboard);
@@ -247,6 +333,7 @@ impl Launcher {
         self.selected = 0;
         self.scroll = 0.0;
         self.calc_value.clear();
+        self.calc_valid = true;
         self.refresh();
     }
 
@@ -256,6 +343,23 @@ impl Launcher {
 
     pub fn show_list(&self) -> bool {
         self.mode != Mode::Calc
+    }
+
+    /// Number of rows the tool menu always reserves, even while filtering, so
+    /// typing in the tool list does not make the island jump up and down.
+    pub fn tool_count() -> usize {
+        5
+    }
+
+    /// Short key hints. Every token is an actual binding handled by the shell.
+    pub fn key_hints(&self) -> &'static str {
+        match self.mode {
+            Mode::Normal => "↑↓ select · Enter open · > tools · Esc close",
+            Mode::Menu => "↑↓ select · Enter/Tab open · Esc close",
+            Mode::Calc => "Enter copy · Esc close",
+            Mode::Emoji => "Arrows select · Enter copy · Esc close",
+            Mode::Clipboard => "↑↓ select · Enter copy · Shift+Del delete · Esc close",
+        }
     }
 
     pub fn result_count(&self) -> usize {
@@ -272,8 +376,92 @@ impl Launcher {
             return;
         }
         let current = self.selected as i32;
-        self.selected = ((current + delta).rem_euclid(n as i32)) as usize;
+        let next = ((current + delta).rem_euclid(n as i32)) as usize;
+        if next != self.selected {
+            self.pending_action = None;
+            self.selected = next;
+        }
         self.ensure_visible(visible.max(1));
+    }
+
+    /// Arrow-key navigation for the emoji grid. Left/Right move one cell,
+    /// Up/Down keep the column and move one row.
+    pub fn move_grid(&mut self, dx: i32, dy: i32, cols: usize, visible_rows: usize) {
+        let n = self.results.len();
+        if n == 0 {
+            return;
+        }
+        let cols = cols.max(1);
+        if dx != 0 {
+            self.selected = (self.selected as i32 + dx).clamp(0, n as i32 - 1) as usize;
+        } else if dy != 0 {
+            let row = self.selected / cols;
+            let col = self.selected % cols;
+            let last_row = (n - 1) / cols;
+            let next_row = (row as i32 + dy).clamp(0, last_row as i32) as usize;
+            self.selected = (next_row * cols + col).min(n - 1);
+        }
+        self.ensure_grid_visible(cols, visible_rows.max(1));
+    }
+
+    pub fn ensure_grid_visible(&mut self, cols: usize, visible_rows: usize) {
+        let n = self.results.len();
+        if n == 0 {
+            self.scroll = 0.0;
+            return;
+        }
+        let cols = cols.max(1);
+        let visible = visible_rows.max(1);
+        let row = self.selected / cols;
+        if row < self.scroll as usize {
+            self.scroll = row as f32;
+        } else if row >= self.scroll as usize + visible {
+            self.scroll = (row + 1 - visible) as f32;
+        }
+        let total_rows = (n + cols - 1) / cols;
+        let max_scroll = total_rows.saturating_sub(visible) as f32;
+        self.scroll = self.scroll.clamp(0.0, max_scroll);
+    }
+
+    /// Wheel scrolling in the emoji grid: scroll by whole grid rows while
+    /// keeping the selected cell's column stable.
+    pub fn scroll_grid_rows(&mut self, delta_rows: f32, cols: usize, visible: usize) {
+        let n = self.results.len();
+        if n == 0 {
+            self.scroll = 0.0;
+            return;
+        }
+        let cols = cols.max(1);
+        let visible = visible.max(1);
+        let total_rows = (n + cols - 1) / cols;
+        let max_scroll = total_rows.saturating_sub(visible) as f32;
+        let old_scroll = self.scroll.clamp(0.0, max_scroll);
+        let new_scroll = (old_scroll + delta_rows).clamp(0.0, max_scroll);
+        let moved_cols = ((new_scroll - old_scroll) * cols as f32).round() as i32;
+        let row = self.selected / cols;
+        let col = self.selected % cols;
+        let next_row = (row as i32 + moved_cols).clamp(0, total_rows as i32 - 1) as usize;
+        self.selected = (next_row * cols + col).min(n - 1);
+        self.scroll = new_scroll;
+    }
+
+    /// Delete the clipboard history entry backing result `index`.
+    pub fn delete_clipboard_result(&mut self, index: usize) -> bool {
+        let Some(entry) = self.results.get(index) else {
+            return false;
+        };
+        let Some(cb_idx) = entry.clipboard_index else {
+            return false;
+        };
+        if cb_idx >= self.clipboard.len() {
+            return false;
+        }
+        self.clipboard.remove(cb_idx);
+        save_clipboard(&self.clipboard);
+        cleanup_clipboard_images(&self.clipboard);
+        self.pending_action = None;
+        self.refresh();
+        true
     }
 
     /// Wheel scrolling moves the whole result container while keeping the
@@ -405,6 +593,8 @@ impl Launcher {
         self.pending_action = None;
         self.query.clear();
         self.cursor = 0;
+        self.selected = 0;
+        self.scroll = 0.0;
         self.refresh();
     }
 
@@ -710,11 +900,17 @@ impl Launcher {
         self.last_refresh = std::time::Instant::now();
         if self.mode == Mode::Calc {
             let expr = self.query.trim();
-            self.calc_value = if expr.is_empty() {
-                String::new()
+            if expr.is_empty() {
+                self.calc_value.clear();
+                self.calc_valid = true;
+            } else if let Some(value) = evaluate(expr) {
+                self.calc_value = value;
+                self.calc_valid = true;
             } else {
-                evaluate(expr).unwrap_or_default()
-            };
+                // Incomplete/invalid expression: keep the last valid result
+                // visible, marked stale, instead of dropping the answer.
+                self.calc_valid = false;
+            }
             self.results.clear();
             self.selected = 0;
             self.scroll = 0.0;
@@ -798,6 +994,7 @@ impl Launcher {
                     glyph: "\u{f009}".to_string(),
                     value: String::new(),
                     app_index: Some(idx),
+                    clipboard_index: None,
                     enter: None,
                 }
             })
@@ -830,6 +1027,7 @@ impl Launcher {
                     glyph: "=".into(),
                     value,
                     app_index: None,
+                    clipboard_index: None,
                     enter: None,
                 }];
             }
@@ -846,7 +1044,7 @@ impl Launcher {
 
     pub fn activate_selected(&mut self, cfg: &Config) {
         if self.mode == Mode::Calc {
-            if !self.calc_value.is_empty() {
+            if self.calc_valid && !self.calc_value.is_empty() {
                 copy_text(&self.calc_value);
                 self.splash = None;
             }
@@ -941,6 +1139,7 @@ fn builtin_commands() -> Vec<Entry> {
             glyph: "\u{f1ec}".into(),
             value: String::new(),
             app_index: None,
+            clipboard_index: None,
             enter: Some(Mode::Calc),
         },
         Entry {
@@ -950,6 +1149,7 @@ fn builtin_commands() -> Vec<Entry> {
             glyph: "\u{f118}".into(),
             value: String::new(),
             app_index: None,
+            clipboard_index: None,
             enter: Some(Mode::Emoji),
         },
         Entry {
@@ -959,6 +1159,7 @@ fn builtin_commands() -> Vec<Entry> {
             glyph: "\u{f0c5}".into(),
             value: String::new(),
             app_index: None,
+            clipboard_index: None,
             enter: Some(Mode::Clipboard),
         },
         Entry {
@@ -968,6 +1169,7 @@ fn builtin_commands() -> Vec<Entry> {
             glyph: "\u{f011}".into(),
             value: String::new(),
             app_index: None,
+            clipboard_index: None,
             enter: None,
         },
         Entry {
@@ -977,6 +1179,7 @@ fn builtin_commands() -> Vec<Entry> {
             glyph: "\u{f021}".into(),
             value: String::new(),
             app_index: None,
+            clipboard_index: None,
             enter: None,
         },
     ]
@@ -1027,6 +1230,7 @@ fn emoji_results(data: &[EmojiEntry], raw: &str) -> Vec<Entry> {
                 glyph: item.emoji.clone(),
                 value: item.emoji.clone(),
                 app_index: None,
+                clipboard_index: None,
                 enter: None,
             }
         })
@@ -1040,8 +1244,9 @@ fn clipboard_results(data: &[ClipboardItem], raw: &str) -> Vec<Entry> {
         .map(|s| s.to_string())
         .collect();
     data.iter()
-        .filter_map(|item| match item {
-            ClipboardItem::Text(text) => {
+        .enumerate()
+        .filter_map(|(index, item)| match item {
+            ClipboardItem::Text { text, copied_at } => {
                 if !tokens.is_empty() {
                     let haystack = text.to_ascii_lowercase();
                     if !tokens.iter().all(|t| haystack.contains(t)) {
@@ -1049,17 +1254,19 @@ fn clipboard_results(data: &[ClipboardItem], raw: &str) -> Vec<Entry> {
                     }
                 }
                 let count = text.chars().count();
+                let base = if count == 1 {
+                    "1 character".to_string()
+                } else {
+                    format!("{count} characters")
+                };
                 Some(Entry {
                     kind: EntryKind::Clipboard,
                     name: clipboard_preview(text),
-                    generic: if count == 1 {
-                        "1 character".into()
-                    } else {
-                        format!("{count} characters")
-                    },
+                    generic: format!("{base}{}", copy_time_suffix(*copied_at)),
                     glyph: "\u{f0c5}".into(),
                     value: text.clone(),
                     app_index: None,
+                    clipboard_index: Some(index),
                     enter: None,
                 })
             }
@@ -1069,9 +1276,11 @@ fn clipboard_results(data: &[ClipboardItem], raw: &str) -> Vec<Entry> {
                 width,
                 height,
                 bytes,
+                copied_at,
             } => {
                 let name = format!("Image · {width}×{height}");
-                let generic = format!("{} · {}", mime_label(mime), human_size(*bytes));
+                let base = format!("{} · {}", mime_label(mime), human_size(*bytes));
+                let generic = format!("{base}{}", copy_time_suffix(*copied_at));
                 if !tokens.is_empty() {
                     let haystack = format!(
                         "{} {} {} {}x{}",
@@ -1094,6 +1303,7 @@ fn clipboard_results(data: &[ClipboardItem], raw: &str) -> Vec<Entry> {
                     glyph: "\u{f0c5}".into(),
                     value,
                     app_index: None,
+                    clipboard_index: Some(index),
                     enter: None,
                 })
             }
@@ -1160,7 +1370,7 @@ fn cleanup_clipboard_images(clipboard: &[ClipboardItem]) {
         .iter()
         .filter_map(|item| match item {
             ClipboardItem::Image { image, .. } => Some(image.as_str()),
-            ClipboardItem::Text(_) => None,
+            ClipboardItem::Text { .. } => None,
         })
         .collect();
     for entry in entries.flatten() {
@@ -1266,7 +1476,7 @@ fn load_clipboard() -> Vec<ClipboardItem> {
     items
         .into_iter()
         .filter(|item| match item {
-            ClipboardItem::Text(_) => true,
+            ClipboardItem::Text { .. } => true,
             ClipboardItem::Image { image, .. } => {
                 clipboard_image_path(image).is_some_and(|path| path.is_file())
             }
@@ -1334,6 +1544,13 @@ fn save_frecency(frecency: &HashMap<String, Frecency>) {
     if let Ok(text) = serde_json::to_string(frecency) {
         let _ = crate::config::write_private(&path, text.as_bytes(), false);
     }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 pub fn copy_text(text: &str) {
@@ -2127,6 +2344,7 @@ mod tests {
             glyph: String::new(),
             value: String::new(),
             app_index: None,
+            clipboard_index: None,
             enter: None,
         }
     }

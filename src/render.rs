@@ -4,8 +4,8 @@ use crate::images;
 use crate::state::{
     Action, CardLayout, Layout, Rect, RowLayout, Shell, BOTTOM_INSET, CARD_PAD, CARD_RADIUS,
     CLOCK_PX, CLOSE_ZONE, DATE_PX, EMPTY_HINT_HEIGHT, GAP, INSET, MEDIA_ARTIST_PX,
-    MEDIA_TIME_PX, MEDIA_TITLE_PX, NOTIF_BODY_PX, NOTIF_ICON, NOTIF_TITLE_PX, OSD_PX,
-    RADIUS, SEARCH_FIELD_HEIGHT, SEARCH_TEXT_PX, TRAY_ICON, VOLUME_HEIGHT,
+    MEDIA_TIME_PX, MEDIA_TITLE_PX, NOTIF_BODY_PX, NOTIF_ICON, NOTIF_META_PX, NOTIF_TITLE_PX,
+    OSD_PX, RADIUS, SEARCH_FIELD_HEIGHT, SEARCH_TEXT_PX, TRAY_ICON, VOLUME_HEIGHT,
 };
 use crate::text::FontSet;
 use crate::theme::{Rgba, Theme};
@@ -445,11 +445,19 @@ impl<'a> Painter<'a> {
         self.fonts.draw_text_center(&mut self.pix, text, cx, cy, px, color, bold);
     }
 
-    fn text_emoji_center(&mut self, text: &str, cx: f32, cy: f32, px: f32, color: Rgba) {
+    fn text_emoji_center(
+        &mut self,
+        text: &str,
+        cx: f32,
+        cy: f32,
+        px: f32,
+        color: Rgba,
+        alpha: f32,
+    ) {
         let cx = cx - self.ox;
         let cy = cy - self.oy;
         self.fonts
-            .draw_emoji_center(&mut self.pix, text, cx, cy, px, color);
+            .draw_emoji_center(&mut self.pix, text, cx, cy, px, color, alpha);
     }
 
     /// Centre an icon glyph on its ink bounds. Falls back to line-box text
@@ -686,6 +694,20 @@ impl<'a> Painter<'a> {
             );
         }
 
+        if let Some((rect, hovered)) = layout.notif_clear {
+            if hovered {
+                self.fill_rect(rect, 8.0, theme.hover().scale_alpha(alpha));
+            }
+            self.text_center(
+                "Clear all",
+                rect.x + rect.w / 2.0,
+                rect.y + rect.h / 2.0,
+                13.0,
+                theme.primary.scale_alpha(alpha),
+                true,
+            );
+        }
+
         // The pinned list is its own clip rectangle: QML's ListView is clipped
         // to `min(content, pinnedListHeight)` and its parent body clips at the
         // pill edge. Without this a partly visible card bleeds through the
@@ -808,8 +830,25 @@ impl<'a> Painter<'a> {
         );
 
         let attach = card.attachment_rect;
+        let meta_h = if card.meta.is_some() {
+            self.fonts.line_height(NOTIF_META_PX, false).max(14.0) + 2.0
+        } else {
+            0.0
+        };
+        let meta_y = rect.y + pad + title_h + 4.0;
+        if let Some(meta) = &card.meta {
+            self.text_clipped(
+                meta,
+                title_x,
+                meta_y,
+                title_w,
+                NOTIF_META_PX,
+                theme.on_surface_variant.scale_alpha(alpha),
+                false,
+            );
+        }
         let body_x = title_x;
-        let body_y = rect.y + pad + title_h + 4.0;
+        let body_y = meta_y + meta_h;
         let line_h = self.fonts.line_height(NOTIF_BODY_PX, false);
         for (i, line) in card.body_lines.iter().enumerate() {
             self.text(
@@ -841,7 +880,7 @@ impl<'a> Painter<'a> {
             theme.on_surface_variant
         };
         self.glyph(
-            "\u{f1f8}",
+            "\u{f00d}",
             close.x + close.w / 2.0,
             close.y + close.h / 2.0,
             13.0,
@@ -1057,6 +1096,25 @@ impl<'a> Painter<'a> {
                         self.draw_launcher_row(row, row.alpha);
                     }
                 }
+                for cell in &launcher.emoji_grid {
+                    let a = cell.alpha.clamp(0.0, 1.0);
+                    if a <= 0.001 {
+                        continue;
+                    }
+                    if cell.selected {
+                        self.fill_rect(cell.rect, 12.0, theme.secondary_container.scale_alpha(a));
+                    } else if cell.hovered {
+                        self.fill_rect(cell.rect, 12.0, theme.hover().scale_alpha(a));
+                    }
+                    let cx = cell.rect.x + cell.rect.w / 2.0;
+                    let cy = cell.rect.y + cell.rect.h / 2.0;
+                    let color = if cell.selected {
+                        theme.primary
+                    } else {
+                        theme.on_surface
+                    };
+                    self.text_emoji_center(&cell.emoji, cx, cy, 28.0, color, a);
+                }
                 if let Some(thumb) = launcher.scroll_thumb {
                     self.fill_rect(
                         thumb,
@@ -1170,18 +1228,42 @@ impl<'a> Painter<'a> {
             }
             if let Some((text, rect, valid)) = &launcher.calc {
                 let lh = self.fonts.line_height(SEARCH_TEXT_PX, true);
+                let color = if *valid {
+                    theme.primary
+                } else {
+                    theme.on_surface_variant.scale_alpha(0.62)
+                };
                 self.text(
                     text,
                     rect.x,
                     rect.y + (rect.h - lh) / 2.0,
                     SEARCH_TEXT_PX,
-                    if *valid {
-                        theme.primary
-                    } else {
-                        theme.on_surface_variant
-                    }
-                    .scale_alpha(search_alpha),
+                    color.scale_alpha(search_alpha),
                     true,
+                );
+            }
+            if let Some((name, rect)) = &launcher.emoji_name {
+                let lh = self.fonts.line_height(13.0, false);
+                self.text_right(
+                    name,
+                    rect.right(),
+                    rect.y + (rect.h - lh) / 2.0,
+                    13.0,
+                    theme.on_surface_variant.scale_alpha(search_alpha),
+                    false,
+                );
+            }
+        }
+        if let Some((hint, rect)) = &launcher.hint {
+            if reveal > 0.001 {
+                let lh = self.fonts.line_height(11.0, false);
+                self.text_center(
+                    hint,
+                    rect.x + rect.w / 2.0,
+                    rect.y + (rect.h - lh) / 2.0,
+                    11.0,
+                    theme.on_surface_variant.scale_alpha(reveal * 0.82),
+                    false,
                 );
             }
         }
@@ -1227,15 +1309,11 @@ impl<'a> Painter<'a> {
         } else if row.hovered {
             self.fill_rect(rect, CARD_RADIUS, theme.hover().scale_alpha(alpha));
         }
-        let icon_rect = Rect::new(
-            rect.x + 12.0,
-            rect.y + (rect.h - 28.0) / 2.0,
-            28.0,
-            28.0,
-        );
+        let icon_rect = row.icon_rect;
         let mut drew = false;
         if let Some(icon) = &row.icon {
-            if let Some(img) = self.images.image(icon, 28) {
+            let target = if row.image { 112 } else { 28 };
+            if let Some(img) = self.images.image(icon, target) {
                 let r = self.local(icon_rect);
                 if row.image {
                     images::draw_image_cover(
@@ -1276,22 +1354,24 @@ impl<'a> Painter<'a> {
                     &glyph,
                     icon_rect.x + icon_rect.w / 2.0,
                     icon_rect.y + icon_rect.h / 2.0,
-                    22.0,
+                    32.0,
                     color,
+                    alpha,
                 );
             } else {
                 self.glyph(
                     &glyph,
                     icon_rect.x + icon_rect.w / 2.0,
                     icon_rect.y + icon_rect.h / 2.0,
-                    18.0,
+                    if row.image { 22.0 } else { 18.0 },
                     color,
                     true,
                 );
             }
         }
         let text_x = icon_rect.right() + 12.0;
-        let text_w = (rect.right() - 12.0 - text_x).max(10.0);
+        let delete_reserve = row.delete.map(|d| d.w + 8.0).unwrap_or(0.0);
+        let text_w = (rect.right() - 12.0 - delete_reserve - text_x).max(10.0);
         let title_h = self.fonts.line_height(16.0, true);
         let label_h = self.fonts.line_height(13.0, false);
         let total = title_h + 4.0 + if row.generic.is_empty() { 0.0 } else { label_h };
@@ -1325,6 +1405,24 @@ impl<'a> Painter<'a> {
                 13.0,
                 color.scale_alpha(alpha),
                 false,
+            );
+        }
+        if let Some(del) = row.delete {
+            if row.delete_hover {
+                self.fill_rect(del, del.w / 2.0, theme.hover().scale_alpha(alpha));
+            }
+            let color = if row.delete_hover {
+                theme.error
+            } else {
+                theme.on_surface_variant
+            };
+            self.glyph(
+                "\u{f00d}",
+                del.x + del.w / 2.0,
+                del.y + del.h / 2.0,
+                13.0,
+                color.scale_alpha(alpha),
+                true,
             );
         }
     }

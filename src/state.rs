@@ -83,6 +83,18 @@ pub const TRAY_MENU_PAD: f32 = 6.0;
 pub const TRAY_MENU_ROW_GAP: f32 = 4.0;
 pub const CARD_PAD: f32 = 12.0;
 pub const NOTIF_ICON: f32 = 18.0;
+/// App/time metadata line inside notification cards.
+pub const NOTIF_META_PX: f32 = 12.0;
+/// Height of the full notification list's "Clear all" row.
+pub const NOTIF_CLEAR_H: f32 = 26.0;
+pub const NOTIF_CLEAR_GAP: f32 = 4.0;
+/// Emoji grid cell and gap; row pitch matches ITEM_HEIGHT + ITEM_SPACING.
+pub const EMOJI_CELL: f32 = 48.0;
+pub const EMOJI_GAP: f32 = 8.0;
+pub const EMOJI_STEP: f32 = EMOJI_CELL + EMOJI_GAP;
+/// Launcher footer key hints.
+pub const LAUNCHER_HINT_H: f32 = 20.0;
+pub const LAUNCHER_HINT_GAP: f32 = 4.0;
 pub const MEDIA_SLIDER_H: f32 = 18.0;
 pub const MEDIA_CONTROLS_H: f32 = 36.0;
 
@@ -128,6 +140,7 @@ pub enum Action {
     TrayIcon(usize),
     Thumb,
     NotificationClose(u32),
+    NotificationClearAll,
     NotificationBody(u32),
     NotificationAttachment(u32),
     VolumeMute,
@@ -138,6 +151,7 @@ pub enum Action {
     MediaSeek,
     MediaClose,
     LauncherRow(usize),
+    LauncherDelete(usize),
     LauncherInput,
     TrayMenuRow(usize),
 }
@@ -417,6 +431,8 @@ pub struct CardLayout {
     pub attachment: Option<ImageRef>,
     pub attachment_rect: Option<Rect>,
     pub close_hover: bool,
+    /// Optional "app · time" metadata line.
+    pub meta: Option<String>,
     /// Body lines wrapped for this card's width, cached so each animation
     /// frame does not re-run word wrapping in layout and again in paint.
     pub body_lines: Arc<Vec<String>>,
@@ -468,6 +484,7 @@ pub struct MediaLayout {
 #[derive(Clone, Debug)]
 pub struct RowLayout {
     pub rect: Rect,
+    pub icon_rect: Rect,
     pub name: String,
     pub generic: String,
     pub glyph: String,
@@ -477,6 +494,18 @@ pub struct RowLayout {
     pub hovered: bool,
     pub confirming: bool,
     pub emoji: bool,
+    /// Clipboard rows get a compact per-item delete button.
+    pub delete: Option<Rect>,
+    pub delete_hover: bool,
+    pub alpha: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct EmojiCellLayout {
+    pub rect: Rect,
+    pub emoji: String,
+    pub selected: bool,
+    pub hovered: bool,
     pub alpha: f32,
 }
 
@@ -493,8 +522,12 @@ pub struct LauncherLayout {
     pub query: String,
     pub glyph: Option<(String, Rect, bool)>,
     pub calc: Option<(String, Rect, bool)>,
+    /// Name of the selected emoji, shown as a trailing field label.
+    pub emoji_name: Option<(String, Rect)>,
     pub list_rect: Rect,
     pub rows: Vec<RowLayout>,
+    pub emoji_grid: Vec<EmojiCellLayout>,
+    pub hint: Option<(String, Rect)>,
     pub scroll_thumb: Option<Rect>,
     pub empty_hint: Option<(String, Rect)>,
     pub splash: Option<(Rect, String, Option<String>)>,
@@ -553,6 +586,8 @@ pub struct Layout {
     pub notif_reveal: f32,
     pub notif_compact: bool,
     pub notif_overflow: bool,
+    /// "Clear all" button in the full notification list (rect, hovered).
+    pub notif_clear: Option<(Rect, bool)>,
     pub control_morph: f32,
     pub volume: Option<VolumeLayout>,
     pub volume_reveal: f32,
@@ -732,6 +767,8 @@ impl Shell {
             - self.bar_height()
             - self.launcher_search_height()
             - SEARCH_LIST_GAP
+            - LAUNCHER_HINT_GAP
+            - LAUNCHER_HINT_H
             - BOTTOM_INSET
             - 4.0;
         let fit = ((avail + ITEM_SPACING) / (ITEM_HEIGHT + ITEM_SPACING))
@@ -962,8 +999,16 @@ impl Shell {
         self.surface != Surface::Notifications && self.closing != Some(Surface::Notifications)
     }
 
+    fn notif_clear_height(&self) -> f32 {
+        if self.notifications.is_empty() {
+            0.0
+        } else {
+            NOTIF_CLEAR_H + NOTIF_CLEAR_GAP
+        }
+    }
+
     fn pinned_height(&self) -> f32 {
-        self.bar_height() + self.notif_area_height() + BOTTOM_INSET
+        self.bar_height() + self.notif_clear_height() + self.notif_area_height() + BOTTOM_INSET
     }
 
     fn notif_area_height(&self) -> f32 {
@@ -1013,8 +1058,24 @@ impl Shell {
         SEARCH_HEADER_HEIGHT
     }
 
+    fn emoji_columns(&self) -> usize {
+        let width = self.cfg.launcher.width as f32 - 2.0 * INSET;
+        ((width + EMOJI_GAP) / EMOJI_STEP).floor().max(1.0) as usize
+    }
+
     fn launcher_rows(&self) -> usize {
-        self.launcher.result_count().clamp(1, self.launcher_visible_rows())
+        let visible = self.launcher_visible_rows();
+        match self.launcher.mode {
+            // Keep the tool list height fixed while the query filters it.
+            Mode::Menu => Launcher::tool_count().clamp(1, visible),
+            Mode::Emoji => {
+                let cols = self.emoji_columns();
+                let count = self.launcher.result_count();
+                let rows = (count + cols - 1) / cols;
+                rows.clamp(1, visible)
+            }
+            _ => self.launcher.result_count().clamp(1, visible),
+        }
     }
 
     fn launcher_list_height(&self) -> f32 {
@@ -1025,11 +1086,15 @@ impl Shell {
     fn launcher_height(&self) -> f32 {
         let base = self.bar_height() + self.launcher_search_height();
         if self.launcher.show_list() {
-            base + SEARCH_LIST_GAP + self.launcher_list_height() + BOTTOM_INSET
+            base + SEARCH_LIST_GAP
+                + self.launcher_list_height()
+                + LAUNCHER_HINT_GAP
+                + LAUNCHER_HINT_H
+                + BOTTOM_INSET
         } else {
-            // Calculator/menu modes hide the list; keep the same bottom
+            // Calculator hides the list; keep a hint row and the same bottom
             // breathing room so the search field never touches the pill edge.
-            base + BOTTOM_INSET
+            base + LAUNCHER_HINT_GAP + LAUNCHER_HINT_H + BOTTOM_INSET
         }
     }
 
@@ -1169,6 +1234,25 @@ impl Shell {
         (self.target_width(), self.target_height())
     }
 
+    fn notif_meta(&self, n: &Notification) -> Option<String> {
+        let app = n.app_name.trim();
+        let time = crate::notifications::format_received_time(n.received_at, "");
+        match (app.is_empty(), time.is_empty()) {
+            (true, true) => None,
+            (true, false) => Some(time),
+            (false, true) => Some(app.to_string()),
+            (false, false) => Some(format!("{app} · {time}")),
+        }
+    }
+
+    fn notif_meta_height(&self, n: &Notification) -> f32 {
+        if self.notif_meta(n).is_some() {
+            self.fonts.line_height(NOTIF_META_PX, false).max(14.0) + 2.0
+        } else {
+            0.0
+        }
+    }
+
     fn notif_body_width(&self, n: &Notification, width: f32, compact: bool) -> (f32, usize) {
         let inner = (width - 2.0 * CARD_PAD - CLOSE_ZONE).max(40.0);
         let attachment = self.attachment_size(n, compact);
@@ -1205,7 +1289,7 @@ impl Shell {
             self.notif_wrap(n, body_w, cap).len() as f32 * line_h
         };
         let row_h = lines.max(attachment.map(|(_, h)| h).unwrap_or(0.0));
-        CARD_PAD + title_h + 4.0 + row_h + CARD_PAD
+        CARD_PAD + title_h + 4.0 + self.notif_meta_height(n) + row_h + CARD_PAD
     }
 
     fn attachment_size(&self, n: &Notification, compact: bool) -> Option<(f32, f32)> {
@@ -2077,6 +2161,26 @@ impl Shell {
         } else if self.notifications.is_empty() {
             layout.notif_empty = true;
         } else {
+            let clear_h = self.notif_clear_height();
+            if clear_h > 0.0 {
+                let label_w = self.fonts.measure("Clear all", 13.0, true);
+                let btn_w = label_w + 24.0;
+                let btn = Rect::new(
+                    x + card_w - btn_w,
+                    y + (NOTIF_CLEAR_H - 24.0) / 2.0,
+                    btn_w,
+                    24.0,
+                );
+                let hovered = self.hover_action == Some(Action::NotificationClearAll);
+                layout.notif_clear = Some((btn, hovered));
+                if self.surface == Surface::Notifications {
+                    layout.hits.push(Hit {
+                        rect: btn,
+                        action: Action::NotificationClearAll,
+                    });
+                }
+                y += clear_h;
+            }
             let area = Rect::new(x, y, card_w, self.notif_area_height());
             let total = self.full_list_height();
             layout.notif_overflow = total > area.h + 1.0;
@@ -2101,14 +2205,14 @@ impl Shell {
     }
 
     fn card(&self, n: &Notification, rect: Rect, compact: bool) -> CardLayout {
+        let meta = self.notif_meta(n);
+        let meta_h = self.notif_meta_height(n);
+        let title_h = self.fonts.line_height(NOTIF_TITLE_PX, true).max(18.0);
         let attachment = if n.attachment.is_some() {
             self.attachment_size(n, compact).map(|(w, h)| {
                 Rect::new(
                     rect.right() - CARD_PAD - CLOSE_ZONE - w,
-                    rect.y
-                        + CARD_PAD
-                        + self.fonts.line_height(NOTIF_TITLE_PX, true).max(18.0)
-                        + 4.0,
+                    rect.y + CARD_PAD + title_h + 4.0 + meta_h,
                     w,
                     h,
                 )
@@ -2131,6 +2235,7 @@ impl Shell {
             attachment: n.attachment.clone(),
             attachment_rect: attachment,
             close_hover,
+            meta,
             body_lines,
         }
     }
@@ -2474,11 +2579,7 @@ impl Shell {
             28.0,
             28.0,
         );
-        let glyph = Some((
-            leading.0.to_string(),
-            glyph_rect,
-            leading.1,
-        ));
+        let glyph = Some((leading.0.to_string(), glyph_rect, leading.1));
         let text_x = glyph_rect.right() + 8.0;
         let text_right = field.right() - 14.0;
         let calc = if mode == Mode::Calc {
@@ -2502,9 +2603,28 @@ impl Shell {
                         tw,
                         calc_lh,
                     ),
-                    !self.launcher.calc_value.is_empty(),
+                    self.launcher.calc_valid && !self.launcher.calc_value.is_empty(),
                 ))
             }
+        } else {
+            None
+        };
+        let emoji_name = if mode == Mode::Emoji {
+            self.launcher.selected_entry().map(|entry| {
+                let max_w = (field.w * 0.42).max(60.0);
+                let clipped = self.fonts.ellipsize(&entry.name, max_w, 13.0, false);
+                let nw = self.fonts.measure(&clipped, 13.0, false);
+                let nlh = self.fonts.line_height(13.0, false);
+                (
+                    clipped,
+                    Rect::new(
+                        text_right - nw,
+                        field.y + (field.h - nlh) / 2.0,
+                        nw,
+                        nlh,
+                    ),
+                )
+            })
         } else {
             None
         };
@@ -2515,15 +2635,18 @@ impl Shell {
         }
         let selection_range = self.launcher.selection();
         let calc_w = calc.as_ref().map(|(_, r, _)| r.w).unwrap_or(0.0);
+        let emoji_w = emoji_name.as_ref().map(|(_, r)| r.w).unwrap_or(0.0);
+        let trailing_w = if calc.is_some() {
+            calc_w + 10.0
+        } else if emoji_name.is_some() {
+            emoji_w + 12.0
+        } else {
+            0.0
+        };
         let line_h = self.fonts.line_height(SEARCH_TEXT_PX, true);
         let query_top = field.y + (field.h - line_h) / 2.0;
         let query_left = text_x;
-        let query_right = text_right
-            - if calc.is_some() {
-                calc_w + 10.0
-            } else {
-                0.0
-            };
+        let query_right = text_right - trailing_w;
         let avail_w = (query_right - query_left).max(1.0);
         let full_w = self.fonts.measure(&query, SEARCH_TEXT_PX, true);
         let caret_offset = self.fonts.measure(&query[..cursor], SEARCH_TEXT_PX, true);
@@ -2559,76 +2682,172 @@ impl Shell {
             0.0
         };
         let list = Rect::new(x + INSET, list_y, w - 2.0 * INSET, list_h);
+        let hint_y = if self.launcher.show_list() {
+            list_y + list_h + LAUNCHER_HINT_GAP
+        } else {
+            y + search_h + LAUNCHER_HINT_GAP
+        };
+        let hint_rect = Rect::new(x + INSET, hint_y, w - 2.0 * INSET, LAUNCHER_HINT_H);
+        let emoji_cols = self.emoji_columns();
         let mut rows = Vec::new();
+        let mut emoji_grid = Vec::new();
         if shown && self.launcher.show_list() {
             let results = &self.launcher.results;
             let scroll = self.launcher.scroll;
-            for (i, entry) in results.iter().enumerate() {
-                let ry = list_y + (i as f32 - scroll) * (ITEM_HEIGHT + ITEM_SPACING);
-                if ry + ITEM_HEIGHT < list_y - 1.0 || ry > list_y + list_h + 1.0 {
-                    continue;
-                }
-                let rect = Rect::new(list.x, ry, list.w, ITEM_HEIGHT);
-                let image = entry.kind == EntryKind::ClipboardImage;
-                let icon = match entry.kind {
-                    EntryKind::App => entry
-                        .app_index
-                        .and_then(|idx| self.launcher.apps.get(idx))
-                        .map(|app| app.icon.clone())
-                        .filter(|s| !s.is_empty()),
-                    EntryKind::ClipboardImage => Some(entry.value.clone()),
-                    _ => None,
-                };
-                let confirming = self
-                    .launcher
-                    .pending_action
-                    .map(|kind| kind == entry.kind)
-                    .unwrap_or(false);
-                let generic = if confirming {
-                    "Press Enter again to confirm".to_string()
-                } else {
-                    entry.generic.clone()
-                };
-                let visible = rect.y >= list_y - 1.0 && rect.bottom() <= list_y + list_h + 1.0;
-                if active && visible {
-                    layout.hits.push(Hit {
+            if mode == Mode::Emoji {
+                let grid_w = emoji_cols as f32 * EMOJI_CELL
+                    + (emoji_cols.saturating_sub(1)) as f32 * EMOJI_GAP;
+                let grid_x = list.x + (list.w - grid_w) / 2.0;
+                for (i, entry) in results.iter().enumerate() {
+                    let row = (i / emoji_cols) as f32 - scroll;
+                    let col = (i % emoji_cols) as f32;
+                    let cy = list_y + 2.0 + row * (ITEM_HEIGHT + ITEM_SPACING);
+                    if cy + EMOJI_CELL < list_y - 1.0 || cy > list_y + list_h + 1.0 {
+                        continue;
+                    }
+                    let rect = Rect::new(
+                        grid_x + col * EMOJI_STEP,
+                        cy,
+                        EMOJI_CELL,
+                        EMOJI_CELL,
+                    );
+                    let visible =
+                        rect.y >= list_y - 1.0 && rect.bottom() <= list_y + list_h + 1.0;
+                    if active && visible {
+                        layout.hits.push(Hit {
+                            rect,
+                            action: Action::LauncherRow(i),
+                        });
+                    }
+                    let local = emoji_grid.len();
+                    emoji_grid.push(EmojiCellLayout {
                         rect,
-                        action: Action::LauncherRow(i),
+                        emoji: entry.glyph.clone(),
+                        selected: self.launcher.selected == i,
+                        hovered: self.hover_action == Some(Action::LauncherRow(i)),
+                        alpha: stagger_alpha(reveal, local, 0.02),
                     });
                 }
-                rows.push(RowLayout {
-                    rect,
-                    name: entry.name.clone(),
-                    generic,
-                    glyph: entry.glyph.clone(),
-                    icon,
-                    image,
-                    selected: self.launcher.selected == i,
-                    hovered: self.hover_action == Some(Action::LauncherRow(i)),
-                    confirming,
-                    emoji: entry.kind == EntryKind::Emoji,
-                    alpha: stagger_alpha(reveal, i, 0.06),
-                });
+            } else {
+                for (i, entry) in results.iter().enumerate() {
+                    let ry = list_y + (i as f32 - scroll) * (ITEM_HEIGHT + ITEM_SPACING);
+                    if ry + ITEM_HEIGHT < list_y - 1.0 || ry > list_y + list_h + 1.0 {
+                        continue;
+                    }
+                    let rect = Rect::new(list.x, ry, list.w, ITEM_HEIGHT);
+                    let image = entry.kind == EntryKind::ClipboardImage;
+                    let is_clipboard = matches!(
+                        entry.kind,
+                        EntryKind::Clipboard | EntryKind::ClipboardImage
+                    );
+                    let icon = match entry.kind {
+                        EntryKind::App => entry
+                            .app_index
+                            .and_then(|idx| self.launcher.apps.get(idx))
+                            .map(|app| app.icon.clone())
+                            .filter(|s| !s.is_empty()),
+                        EntryKind::ClipboardImage => Some(entry.value.clone()),
+                        _ => None,
+                    };
+                    let confirming = self
+                        .launcher
+                        .pending_action
+                        .map(|kind| kind == entry.kind)
+                        .unwrap_or(false);
+                    let generic = if confirming {
+                        "Press Enter again to confirm".to_string()
+                    } else {
+                        entry.generic.clone()
+                    };
+                    let visible =
+                        rect.y >= list_y - 1.0 && rect.bottom() <= list_y + list_h + 1.0;
+                    // Clipboard images get a larger preview (56x40) than the
+                    // standard 28 px row icon.
+                    let icon_rect = if image {
+                        Rect::new(
+                            rect.x + 12.0,
+                            rect.y + (rect.h - 40.0) / 2.0,
+                            56.0,
+                            40.0,
+                        )
+                    } else {
+                        Rect::new(
+                            rect.x + 12.0,
+                            rect.y + (rect.h - 28.0) / 2.0,
+                            28.0,
+                            28.0,
+                        )
+                    };
+                    let delete = is_clipboard.then(|| {
+                        Rect::new(
+                            rect.right() - 36.0,
+                            rect.y + (rect.h - 28.0) / 2.0,
+                            28.0,
+                            28.0,
+                        )
+                    });
+                    if active && visible {
+                        layout.hits.push(Hit {
+                            rect,
+                            action: Action::LauncherRow(i),
+                        });
+                        if let Some(del) = delete {
+                            layout.hits.push(Hit {
+                                rect: del,
+                                action: Action::LauncherDelete(i),
+                            });
+                        }
+                    }
+                    rows.push(RowLayout {
+                        rect,
+                        icon_rect,
+                        name: entry.name.clone(),
+                        generic,
+                        glyph: entry.glyph.clone(),
+                        icon,
+                        image,
+                        selected: self.launcher.selected == i,
+                        hovered: self.hover_action == Some(Action::LauncherRow(i)),
+                        confirming,
+                        emoji: entry.kind == EntryKind::Emoji,
+                        delete,
+                        delete_hover: self.hover_action == Some(Action::LauncherDelete(i)),
+                        alpha: stagger_alpha(reveal, i, 0.06),
+                    });
+                }
             }
         }
-        let total = self.launcher.result_count();
-        let visible_rows = self.launcher_visible_rows();
-        let scroll_thumb = if active && total > visible_rows {
-            let ratio = visible_rows as f32 / total as f32;
-            let track_h = list_h;
-            let thumb_h = (track_h * ratio).max(24.0);
-            let max_scroll = (total - visible_rows) as f32;
-            let frac = if max_scroll > 0.0 {
-                (self.launcher.scroll / max_scroll).clamp(0.0, 1.0)
+        let scroll_thumb = if active && self.launcher.show_list() {
+            let shown = self.launcher_rows();
+            let (total_units, max_scroll) = if mode == Mode::Emoji {
+                let count = self.launcher.result_count();
+                let rows = (count + emoji_cols - 1) / emoji_cols;
+                (rows, rows.saturating_sub(shown) as f32)
+            } else if mode == Mode::Menu {
+                let count = self.launcher.result_count();
+                (count, count.saturating_sub(shown) as f32)
             } else {
-                0.0
+                let count = self.launcher.result_count();
+                (count, count.saturating_sub(shown) as f32)
             };
-            Some(Rect::new(
-                list.right() - 3.0,
-                list_y + frac * (track_h - thumb_h),
-                3.0,
-                thumb_h,
-            ))
+            if total_units > shown {
+                let ratio = shown as f32 / total_units as f32;
+                let track_h = list_h;
+                let thumb_h = (track_h * ratio).max(24.0);
+                let frac = if max_scroll > 0.0 {
+                    (self.launcher.scroll / max_scroll).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                Some(Rect::new(
+                    list.right() - 3.0,
+                    list_y + frac * (track_h - thumb_h),
+                    3.0,
+                    thumb_h,
+                ))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -2689,8 +2908,11 @@ impl Shell {
             query,
             glyph,
             calc,
+            emoji_name,
             list_rect: list,
             rows,
+            emoji_grid,
+            hint: Some((self.launcher.key_hints().to_string(), hint_rect)),
             scroll_thumb,
             empty_hint,
             splash,
@@ -2851,7 +3073,10 @@ impl Shell {
         }
         if self.surface == Surface::Launcher {
             if let Some(Action::LauncherRow(i)) = action {
-                self.launcher.selected = i;
+                if self.launcher.selected != i {
+                    self.launcher.pending_action = None;
+                    self.launcher.selected = i;
+                }
             }
         }
         if self.surface == Surface::Tray {
@@ -2903,6 +3128,11 @@ impl Shell {
                         n.dismiss(id);
                     }
                 }
+                Some(Action::NotificationClearAll) => {
+                    if let Some(n) = self.notif.clone() {
+                        n.clear();
+                    }
+                }
                 Some(Action::NotificationAttachment(id)) => {
                     if let Some(n) = self.notifications.iter().find(|n| n.id == id) {
                         let target = n.open_target.clone().or_else(|| match &n.attachment {
@@ -2914,7 +3144,15 @@ impl Shell {
                         }
                     }
                 }
-                Some(Action::NotificationBody(_)) => {}
+                Some(Action::NotificationBody(id)) => {
+                    // Clicking the compact hover/preview card expands it into
+                    // the full notification centre.
+                    if self.notif_compact()
+                        && self.notifications.iter().any(|n| n.id == id)
+                    {
+                        self.open_surface(Surface::Notifications);
+                    }
+                }
                 Some(Action::VolumeMute) => {
                     self.volume_toggle_mute_local(now);
                 }
@@ -2938,8 +3176,16 @@ impl Shell {
                     }
                 }
                 Some(Action::LauncherRow(i)) => {
-                    self.launcher.selected = i;
+                    if self.launcher.selected != i {
+                        self.launcher.pending_action = None;
+                        self.launcher.selected = i;
+                    }
                     self.launcher_activate(now);
+                }
+                Some(Action::LauncherDelete(i)) => {
+                    if self.launcher.delete_clipboard_result(i) {
+                        self.reset_caret(now);
+                    }
                 }
                 Some(Action::TrayMenuRow(i)) => {
                     if let Some(entry) = self.tray_menu.get(i) {
@@ -3062,9 +3308,15 @@ impl Shell {
                 self.volume_apply_local(next, now);
             }
             Some(Action::LauncherRow(_)) | Some(Action::LauncherInput) => {
-                let visible = self.launcher_visible_rows();
                 let rows = if delta > 0.0 { -1.0 } else { 1.0 };
-                self.launcher.scroll_rows(rows, visible);
+                if self.launcher.mode == Mode::Emoji {
+                    let cols = self.emoji_columns();
+                    let visible = self.launcher_rows();
+                    self.launcher.scroll_grid_rows(rows, cols, visible);
+                } else {
+                    let visible = self.launcher_visible_rows();
+                    self.launcher.scroll_rows(rows, visible);
+                }
             }
             _ => {
                 if self.surface == Surface::Notifications && !self.notif_compact() {
@@ -3157,7 +3409,14 @@ impl Shell {
         let ctrl = self.modifiers.ctrl;
         let shift = self.modifiers.shift;
         let alt = self.modifiers.alt || self.modifiers.logo;
+        let emoji_mode = self.launcher.mode == Mode::Emoji;
+        let clipboard_mode = self.launcher.mode == Mode::Clipboard;
         match keysym {
+            Keysym::Delete if shift && clipboard_mode => {
+                if self.launcher.delete_clipboard_result(self.launcher.selected) {
+                    self.reset_caret(now);
+                }
+            }
             Keysym::BackSpace if ctrl => self.launcher.word_backspace(),
             Keysym::BackSpace => {
                 if self.launcher.mode != Mode::Normal
@@ -3173,10 +3432,16 @@ impl Shell {
             Keysym::Delete => self.launcher.delete_forward(),
             Keysym::Left if ctrl => self.launcher.move_word(-1, shift),
             Keysym::Right if ctrl => self.launcher.move_word(1, shift),
+            // In the emoji picker plain arrow keys navigate the grid; Ctrl+
+            // arrows still move the text cursor through the search query.
+            Keysym::Left if emoji_mode => self.emoji_move(-1, 0),
+            Keysym::Right if emoji_mode => self.emoji_move(1, 0),
             Keysym::Left => self.launcher.move_cursor(-1, shift),
             Keysym::Right => self.launcher.move_cursor(1, shift),
             Keysym::Home => self.launcher.move_home(shift),
             Keysym::End => self.launcher.move_end(shift),
+            Keysym::Up if emoji_mode => self.emoji_move(0, -1),
+            Keysym::Down if emoji_mode => self.emoji_move(0, 1),
             Keysym::Up => self.launcher.move_selection(-1, self.launcher_visible_rows()),
             Keysym::Down => self.launcher.move_selection(1, self.launcher_visible_rows()),
             Keysym::Return | Keysym::KP_Enter => self.launcher_activate(now),
@@ -3216,6 +3481,12 @@ impl Shell {
         self.dirty = true;
     }
 
+    fn emoji_move(&mut self, dx: i32, dy: i32) {
+        let cols = self.emoji_columns();
+        let visible = self.launcher_rows();
+        self.launcher.move_grid(dx, dy, cols, visible);
+    }
+
     fn launcher_activate(&mut self, now: Instant) {
         if self.launcher.mode == Mode::Calc {
             self.launcher.activate_selected(&self.cfg);
@@ -3245,7 +3516,9 @@ impl Shell {
         let close = match entry.kind {
             EntryKind::MenuCalc | EntryKind::MenuEmoji | EntryKind::MenuClipboard | EntryKind::App => false,
             EntryKind::Calc | EntryKind::Emoji | EntryKind::Clipboard | EntryKind::ClipboardImage => true,
-            EntryKind::Shutdown | EntryKind::Reboot => before_pending != Some(entry.kind),
+            // First activation only arms confirmation (keep the launcher open);
+            // the second performs the action and closes.
+            EntryKind::Shutdown | EntryKind::Reboot => before_pending == Some(entry.kind),
         };
         if close && self.launcher.splash.is_none() {
             self.close_surface(now);
