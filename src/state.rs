@@ -688,6 +688,9 @@ pub struct LauncherLayout {
     pub rows: Vec<RowLayout>,
     /// Previous result rows fading out during a filter/view transition.
     pub outgoing_rows: Vec<RowLayout>,
+    /// Gliding selection highlight shared by rows and emoji cells.
+    pub highlight: Option<Rect>,
+    pub highlight_radius: f32,
     pub emoji_grid: Vec<EmojiCellLayout>,
     pub scroll_thumb: Option<Rect>,
     pub empty_hint: Option<(String, Rect)>,
@@ -857,6 +860,10 @@ pub struct Shell {
     last_rows: Vec<RowLayout>,
     outgoing_rows: Vec<RowLayout>,
     row_transition_at: Option<Instant>,
+    /// Four springs (x, y, w, h) for the launcher selection highlight so
+    /// arrow-key selection changes glide between rows/grid cells.
+    launcher_highlight: [Spring; 4],
+    launcher_highlight_target: Option<Rect>,
     /// True when the previous tick had tweens running, so the first tick
     /// after they finish paints one final exact-target frame.
     was_animating: bool,
@@ -1016,6 +1023,8 @@ impl Shell {
             last_rows: Vec::new(),
             outgoing_rows: Vec::new(),
             row_transition_at: None,
+            launcher_highlight: [Spring::selection(0.0); 4],
+            launcher_highlight_target: None,
             was_animating: false,
             dirty: true,
         };
@@ -1829,6 +1838,7 @@ impl Shell {
             self.last_rows.clear();
             self.outgoing_rows.clear();
             self.row_transition_at = None;
+            self.launcher_highlight_target = None;
             if !from_hover {
                 // Opening from idle/pinned panels has no volume control to
                 // morph from; start with the search field already in place.
@@ -1899,9 +1909,18 @@ impl Shell {
 
     pub fn tick(&mut self, now: Instant) -> bool {
         self.anims.step(now);
+        for spring in self.launcher_highlight.iter_mut() {
+            spring.step(now);
+        }
         let was_dirty = self.dirty;
         self.dirty = false;
-        let animating = self.anims.active(now) || self.row_transition_at.is_some();
+        let highlight_active = self
+            .launcher_highlight
+            .iter()
+            .any(|spring| spring.active(now));
+        let animating = self.anims.active(now)
+            || self.row_transition_at.is_some()
+            || highlight_active;
         let settling = self.was_animating && !animating;
 
         // Qt's HoverHandler on the pill updates as the pill's geometry changes;
@@ -2135,6 +2154,10 @@ impl Shell {
             || self.dirty
             || self.anims.active(now)
             || self.row_transition_at.is_some()
+            || self
+                .launcher_highlight
+                .iter()
+                .any(|spring| spring.active(now))
             || self.closing.is_some()
             || self.menu_close_at.is_some()
             || self.osd.is_some()
@@ -3037,6 +3060,46 @@ impl Shell {
                 cell.alpha *= transition;
             }
         }
+        // Glide the selected-row / selected-emoji highlight between targets.
+        let selected_rect = if active && self.launcher.show_list() {
+            rows.iter()
+                .find(|r| r.selected)
+                .map(|r| r.rect)
+                .or_else(|| {
+                    emoji_grid
+                        .iter()
+                        .find(|c| c.selected)
+                        .map(|c| c.rect)
+                })
+        } else {
+            None
+        };
+        let mut highlight = None;
+        let highlight_radius = if mode == Mode::Emoji { 12.0 } else { 14.0 };
+        if let Some(target) = selected_rect {
+            if self.launcher_highlight_target != Some(target) {
+                let vals = [target.x, target.y, target.w, target.h];
+                if self.launcher_highlight_target.is_none() {
+                    for (spring, value) in self.launcher_highlight.iter_mut().zip(vals) {
+                        spring.jump(value);
+                    }
+                } else {
+                    for (spring, value) in self.launcher_highlight.iter_mut().zip(vals) {
+                        spring.set(value, 0.2, now);
+                    }
+                }
+                self.launcher_highlight_target = Some(target);
+            }
+            let r = Rect::new(
+                self.launcher_highlight[0].value(now),
+                self.launcher_highlight[1].value(now),
+                self.launcher_highlight[2].value(now).max(0.0),
+                self.launcher_highlight[3].value(now).max(0.0),
+            );
+            highlight = Some(r);
+        } else {
+            self.launcher_highlight_target = None;
+        }
         let scroll_thumb = if active && self.launcher.show_list() {
             let shown = self.launcher_rows();
             let (total_units, max_scroll) = if mode == Mode::Emoji {
@@ -3132,6 +3195,8 @@ impl Shell {
             list_rect: list,
             rows,
             outgoing_rows,
+            highlight,
+            highlight_radius,
             emoji_grid,
             scroll_thumb,
             empty_hint,

@@ -1170,6 +1170,13 @@ impl<'a> Painter<'a> {
             let saved = self.clip;
             if let Some(list_clip) = self.clip_to(launcher.list_rect) {
                 self.set_clip(Some(list_clip));
+                if let Some(highlight) = launcher.highlight {
+                    self.fill_rect(
+                        highlight,
+                        launcher.highlight_radius,
+                        theme.secondary_container.scale_alpha(reveal),
+                    );
+                }
                 for row in &launcher.outgoing_rows {
                     if row.alpha > 0.001 {
                         self.draw_launcher_row(row, row.alpha);
@@ -1185,9 +1192,7 @@ impl<'a> Painter<'a> {
                     if a <= 0.001 {
                         continue;
                     }
-                    if cell.selected {
-                        self.fill_rect(cell.rect, 12.0, theme.secondary_container.scale_alpha(a));
-                    } else if cell.hovered {
+                    if cell.hovered {
                         self.fill_rect(cell.rect, 12.0, theme.hover().scale_alpha(a));
                     }
                     let cx = cell.rect.x + cell.rect.w / 2.0;
@@ -1374,7 +1379,7 @@ impl<'a> Painter<'a> {
         rect.y += row.slide_y;
         let mut icon_rect = row.icon_rect;
         icon_rect.y += row.slide_y;
-        self.list_row_chrome(rect, RADIUS, INSET, row.selected, row.hovered, alpha);
+        self.list_row_chrome(rect, RADIUS, INSET, false, row.hovered, alpha);
         let mut drew = false;
         if let Some(icon) = &row.icon {
             let target = if row.image { 112 } else { 28 };
