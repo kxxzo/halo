@@ -274,6 +274,11 @@ pub fn draw(shell: &mut Shell, layout: &Layout, full: &mut PixmapMut, damage: Bo
         timer.mark("close");
     }
 
+    // Clip every painted pixel to the island's animated rounded silhouette.
+    // This runs before the unclipped OSD so corner content can never spill
+    // outside the pill while its geometry moves.
+    clip_to_rounded_pill(full, pill, RADIUS, damage);
+
     if std::env::var_os("HALO_CLIP_DEBUG").is_some() {
         let (cl, ct, cr, cb) = (
             pill.x.floor() as i64,
@@ -322,6 +327,72 @@ pub fn draw(shell: &mut Shell, layout: &Layout, full: &mut PixmapMut, damage: Bo
         draw_osd(full, rect, text, *reveal, &theme, &mut shell.fonts);
     }
     timer.mark("osd");
+}
+
+/// Multiply the rendered buffer (premultiplied RGBA) by the rounded-pill
+/// coverage. Pixels fully inside keep their values; corners outside become
+/// transparent and edge pixels get antialiased coverage.
+fn clip_to_rounded_pill(full: &mut PixmapMut, pill: Rect, radius: f32, damage: Bounds) {
+    if pill.w <= 0.0 || pill.h <= 0.0 {
+        return;
+    }
+    let r = radius.min(pill.w / 2.0).min(pill.h / 2.0).max(0.0);
+    let fw = full.width() as i32;
+    let fh = full.height() as i32;
+    let x0 = (pill.x.floor() as i32)
+        .max(damage.0)
+        .clamp(0, fw);
+    let y0 = (pill.y.floor() as i32)
+        .max(damage.1)
+        .clamp(0, fh);
+    let x1 = ((pill.x + pill.w).ceil() as i32)
+        .min(damage.2)
+        .clamp(0, fw);
+    let y1 = ((pill.y + pill.h).ceil() as i32)
+        .min(damage.3)
+        .clamp(0, fh);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let stride = fw as usize * 4;
+    let data = full.data_mut();
+    let cx = pill.x + pill.w / 2.0;
+    let cy = pill.y + pill.h / 2.0;
+    let hx = pill.w / 2.0 - r;
+    let hy = pill.h / 2.0 - r;
+    let corner_x0 = (pill.x + r).floor() as i32;
+    let corner_x1 = (pill.x + pill.w - r).ceil() as i32;
+    let corner_y0 = (pill.y + r).floor() as i32;
+    let corner_y1 = (pill.y + pill.h - r).ceil() as i32;
+    for py in y0..y1 {
+        let y = py as f32 + 0.5;
+        let in_mid_y = py >= corner_y0 && py < corner_y1;
+        for px in x0..x1 {
+            let x = px as f32 + 0.5;
+            // Straight middle bands need no distance evaluation.
+            if in_mid_y || (px >= corner_x0 && px < corner_x1) {
+                continue;
+            }
+            let qx = (x - cx).abs() - hx;
+            let qy = (y - cy).abs() - hy;
+            let dist = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
+                + qx.max(qy).min(0.0)
+                - r;
+            let cov = (0.5 - dist).clamp(0.0, 1.0);
+            if cov >= 0.999 {
+                continue;
+            }
+            let i = py as usize * stride + px as usize * 4;
+            if cov <= 0.001 {
+                data[i..i + 4].fill(0);
+            } else {
+                let c = (cov * 256.0).round().clamp(0.0, 256.0) as u32;
+                for k in 0..4 {
+                    data[i + k] = ((data[i + k] as u32 * c + 128) >> 8).min(255) as u8;
+                }
+            }
+        }
+    }
 }
 
 struct Painter<'a> {
