@@ -68,6 +68,9 @@ pub const WS_HEIGHT: f32 = 8.0;
 pub const WS_GAP: f32 = 8.0;
 pub const SEARCH_TEXT_PX: f32 = 17.0;
 pub const SLIDER_TRACK_H: f32 = 6.0;
+/// Extra pointer slop around slider tracks so the round handle (and its hover
+/// halo) remains grabbable all the way to either end.
+pub const SLIDER_HIT_RADIUS: f32 = 12.0;
 pub const MEDIA_TITLE_PX: f32 = 17.0;
 pub const MEDIA_ARTIST_PX: f32 = 14.0;
 pub const MEDIA_TIME_PX: f32 = 13.0;
@@ -102,6 +105,17 @@ pub struct Rect {
 impl Rect {
     pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
         Self { x, y, w, h }
+    }
+
+    /// Pointer target for a slider track, expanded so dragging works from the
+    /// handle even where it overhangs the track at 0% or 100%.
+    pub fn slider_hit(track: Rect) -> Self {
+        Self {
+            x: track.x - SLIDER_HIT_RADIUS,
+            y: track.y - SLIDER_HIT_RADIUS,
+            w: track.w + 2.0 * SLIDER_HIT_RADIUS,
+            h: track.h + 2.0 * SLIDER_HIT_RADIUS,
+        }
     }
 
     pub fn right(&self) -> f32 {
@@ -2301,13 +2315,15 @@ impl Shell {
             }
         };
         if morph > 0.05 && reveal > 0.05 {
+            // Register the slider before the mute button so the button keeps
+            // priority if the expanded slider target touches its edge.
+            layout.hits.push(Hit {
+                rect: Rect::slider_hit(track),
+                action: Action::VolumeTrack,
+            });
             layout.hits.push(Hit {
                 rect: mute,
                 action: Action::VolumeMute,
-            });
-            layout.hits.push(Hit {
-                rect: Rect::new(track.x, track.y - 12.0, track.w, track.h + 24.0),
-                action: Action::VolumeTrack,
             });
         }
         layout.volume = Some(VolumeLayout {
@@ -2411,7 +2427,7 @@ impl Shell {
         }
         if mv.can_seek {
             layout.hits.push(Hit {
-                rect: Rect::new(track_x, slider_y, track_w, MEDIA_SLIDER_H),
+                rect: Rect::slider_hit(track),
                 action: Action::MediaSeek,
             });
         }
@@ -3709,6 +3725,19 @@ mod tests {
         t.set(1.0, 0.0, now);
         assert_eq!(t.value(now), 1.0);
         assert!(!t.active(now));
+    }
+
+    #[test]
+    fn slider_hit_includes_handle_ends_and_halo() {
+        let track = Rect::new(100.0, 50.0, 200.0, SLIDER_TRACK_H);
+        let hit = Rect::slider_hit(track);
+        // Handle at 0% and 100% plus its full hover halo.
+        assert!(hit.contains(100.0 - 12.0, 53.0));
+        assert!(hit.contains(300.0 + 11.9, 53.0));
+        assert!(hit.contains(100.0, 53.0 - 11.9));
+        assert!(hit.contains(100.0, 53.0 + 11.9));
+        assert!(!hit.contains(100.0 - 12.1, 53.0));
+        assert!(!hit.contains(300.0 + 12.1, 53.0));
     }
 
     #[test]
