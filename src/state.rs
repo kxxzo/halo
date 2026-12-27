@@ -265,6 +265,11 @@ pub const OPACITY_SPRING: SpringConfig = SpringConfig {
     damping: 1.0,
     stiffness: 1600.0,
 };
+/// Media artwork card <-> avatar morph, tuned to settle in roughly 300-350 ms.
+pub const MEDIA_MORPH_SPRING: SpringConfig = SpringConfig {
+    damping: 0.9,
+    stiffness: 600.0,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Spring {
@@ -494,7 +499,7 @@ impl Anims {
             media_controls: Spring::opacity(0.0),
             launcher_reveal: Spring::opacity(0.0),
             tray_reveal: Spring::opacity(0.0),
-            hero: Spring::island(0.0),
+            hero: Spring::new(MEDIA_MORPH_SPRING, 0.0),
             hero_opacity: Spring::opacity(0.0),
             osd: Spring::opacity(0.0),
             volume: Spring::selection(0.0),
@@ -3827,6 +3832,16 @@ mod tests {
         assert_eq!(SELECTION_SPRING.stiffness, 800.0);
         assert_eq!(OPACITY_SPRING.damping, 1.0);
         assert_eq!(OPACITY_SPRING.stiffness, 1600.0);
+    }
+
+    #[test]
+    fn media_morph_settles_around_third_of_a_second() {
+        let now = Instant::now();
+        let mut hero = Spring::new(MEDIA_MORPH_SPRING, 0.0);
+        hero.set(1.0, 0.3, now);
+        assert!(hero.active(now + Duration::from_millis(200)));
+        assert!(!hero.active(now + Duration::from_millis(400)));
+        assert_eq!(hero.value(now + Duration::from_millis(400)), 1.0);
     }
 
     #[test]
