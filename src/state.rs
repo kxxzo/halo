@@ -3216,15 +3216,34 @@ impl Shell {
         self.last_rows = rows.clone();
         self.last_emoji = emoji_grid.clone();
         // Glide the selected-row / selected-emoji highlight between targets.
+        // Keep the highlight inside the visible list area so it never gets
+        // clipped while content scrolls or reflows. When the selected row is
+        // just outside the viewport during a scroll, clamping pins the
+        // highlight to the top/bottom slot while the list moves underneath it.
         let selected_rect = if active && self.launcher.show_list() {
             rows.iter()
                 .find(|r| r.selected)
-                .map(|r| r.rect)
+                .map(|r| {
+                    let min_y = list_y;
+                    let max_y = (list_y + list_h - r.rect.h).max(min_y);
+                    Rect::new(
+                        r.rect.x.clamp(list.x, (list.x + list.w - r.rect.w).max(list.x)),
+                        r.rect.y.clamp(min_y, max_y),
+                        r.rect.w,
+                        r.rect.h,
+                    )
+                })
                 .or_else(|| {
-                    emoji_grid
-                        .iter()
-                        .find(|c| c.selected)
-                        .map(|c| c.rect)
+                    emoji_grid.iter().find(|c| c.selected).map(|c| {
+                        let min_y = list_y + 2.0;
+                        let max_y = (list_y + list_h - 2.0 - c.rect.h).max(min_y);
+                        Rect::new(
+                            c.rect.x.clamp(list.x, (list.x + list.w - c.rect.w).max(list.x)),
+                            c.rect.y.clamp(min_y, max_y),
+                            c.rect.w,
+                            c.rect.h,
+                        )
+                    })
                 })
         } else {
             None

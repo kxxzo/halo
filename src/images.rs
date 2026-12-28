@@ -1486,6 +1486,26 @@ mod tests {
     use tiny_skia::Pixmap;
 
     #[test]
+    fn rounded_corner_stays_transparent_with_partial_alpha() {
+        let mut pixmap = Pixmap::new(200, 120).unwrap();
+        let clip = Some((10.0, 20.0, 180.0, 100.0));
+        fill_rounded_clipped(
+            &mut pixmap.as_mut(),
+            20.0,
+            30.0,
+            140.0,
+            52.0,
+            14.0,
+            Rgba::new(88, 66, 50, 200),
+            clip,
+        );
+        let corner = pixmap.pixel(21, 31).unwrap();
+        assert_eq!(corner.alpha(), 0, "corner should stay transparent");
+        let inside = pixmap.pixel(90, 50).unwrap();
+        assert!(inside.alpha() > 0);
+    }
+
+    #[test]
     fn clipped_rounded_fill_paints_at_offset_clip() {
         let mut pixmap = Pixmap::new(200, 120).unwrap();
         let clip = Some((20.0, 20.0, 120.0, 80.0));
