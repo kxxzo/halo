@@ -705,7 +705,6 @@ pub struct RowLayout {
     pub icon: Option<String>,
     pub image: bool,
     pub selected: bool,
-    pub hovered: bool,
     pub confirming: bool,
     pub emoji: bool,
     /// Clipboard rows get a compact per-item delete button.
@@ -721,7 +720,6 @@ pub struct EmojiCellLayout {
     pub rect: Rect,
     pub emoji: String,
     pub selected: bool,
-    pub hovered: bool,
     pub alpha: f32,
     /// Vertical offset while the content slides between views or reflows.
     pub slide_y: f32,
@@ -3006,7 +3004,6 @@ impl Shell {
                         rect,
                         emoji: entry.glyph.clone(),
                         selected: self.launcher.selected == i,
-                        hovered: self.hover_action == Some(Action::LauncherRow(i)),
                         alpha: stagger_alpha(reveal, local, 0.02),
                         slide_y: 0.0,
                     });
@@ -3090,7 +3087,6 @@ impl Shell {
                         icon,
                         image,
                         selected: self.launcher.selected == i,
-                        hovered: self.hover_action == Some(Action::LauncherRow(i)),
                         confirming,
                         emoji: entry.kind == EntryKind::Emoji,
                         delete,
@@ -3531,14 +3527,6 @@ impl Shell {
                 }
             }
             Drag::None => {}
-        }
-        if self.surface == Surface::Launcher {
-            if let Some(Action::LauncherRow(i)) = action {
-                if self.launcher.selected != i {
-                    self.launcher.pending_action = None;
-                    self.launcher.selected = i;
-                }
-            }
         }
         if self.surface == Surface::Tray {
             self.menu_hover_row = match action {

@@ -1224,9 +1224,6 @@ impl<'a> Painter<'a> {
                     }
                     let mut rect = cell.rect;
                     rect.y += cell.slide_y;
-                    if cell.hovered {
-                        self.fill_rect(rect, 12.0, theme.hover().scale_alpha(a));
-                    }
                     let cx = rect.x + rect.w / 2.0;
                     let cy = rect.y + rect.h / 2.0;
                     let color = if cell.selected {
@@ -1411,7 +1408,6 @@ impl<'a> Painter<'a> {
         rect.y += row.slide_y;
         let mut icon_rect = row.icon_rect;
         icon_rect.y += row.slide_y;
-        self.list_row_chrome(rect, RADIUS, INSET, false, row.hovered, alpha);
         let mut drew = false;
         if let Some(icon) = &row.icon {
             let target = if row.image { 112 } else { 28 };
