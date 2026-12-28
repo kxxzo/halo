@@ -862,10 +862,12 @@ pub struct Shell {
     pub art_ratio: f32,
     pub art_path: String,
     last_row_sig: String,
+    last_mode: Option<Mode>,
     last_rows: Vec<RowLayout>,
     last_emoji: Vec<EmojiCellLayout>,
     outgoing_rows: Vec<RowLayout>,
     outgoing_emoji: Vec<EmojiCellLayout>,
+    content_slide: bool,
     row_transition_at: Option<Instant>,
     /// Four springs (x, y, w, h) for the launcher selection highlight so
     /// arrow-key selection changes glide between rows/grid cells.
@@ -1027,10 +1029,12 @@ impl Shell {
             art_ratio: 1.0,
             art_path: String::new(),
             last_row_sig: String::new(),
+            last_mode: None,
             last_rows: Vec::new(),
             last_emoji: Vec::new(),
             outgoing_rows: Vec::new(),
             outgoing_emoji: Vec::new(),
+            content_slide: false,
             row_transition_at: None,
             launcher_highlight: [Spring::selection(0.0); 4],
             launcher_highlight_target: None,
@@ -1844,10 +1848,12 @@ impl Shell {
         }
         if surface == Surface::Launcher {
             self.last_row_sig.clear();
+            self.last_mode = None;
             self.last_rows.clear();
             self.last_emoji.clear();
             self.outgoing_rows.clear();
             self.outgoing_emoji.clear();
+            self.content_slide = false;
             self.row_transition_at = None;
             self.launcher_highlight_target = None;
             if !from_hover {
@@ -3026,20 +3032,23 @@ impl Shell {
                 .collect::<Vec<_>>()
                 .join("\x1f")
         );
-        // Any view or filter change slides the whole content block linearly:
-        // the outgoing results move up and out, the new results enter from
-        // below. Both stay fully opaque (no cross-fade), and the snapshot is
-        // taken after offsets are applied so rapid retargets resume smoothly.
+        // View switches slide the whole content block linearly (outgoing
+        // upward, incoming from below) with no opacity fade. Filter changes
+        // keep the same list in place and slide surviving rows/cells from
+        // their old positions to their new slots, also linearly and opaque.
+        let view_change = self.last_mode.is_some_and(|m| m != mode);
         if self.surface == Surface::Launcher
+            && self.last_mode.is_some()
             && self.last_row_sig != sig
-            && !self.last_row_sig.is_empty()
             && (!self.last_rows.is_empty() || !self.last_emoji.is_empty())
             && list_h > 0.0
         {
             self.outgoing_rows = std::mem::take(&mut self.last_rows);
             self.outgoing_emoji = std::mem::take(&mut self.last_emoji);
             self.row_transition_at = Some(now);
+            self.content_slide = view_change;
         }
+        self.last_mode = Some(mode);
         self.last_row_sig = sig;
         let mut outgoing_rows = Vec::new();
         let mut outgoing_emoji = Vec::new();
@@ -3051,8 +3060,9 @@ impl Shell {
         if transition >= 0.999 {
             self.outgoing_rows.clear();
             self.outgoing_emoji.clear();
+            self.content_slide = false;
             self.row_transition_at = None;
-        } else {
+        } else if self.content_slide {
             let old_bottom = self
                 .outgoing_rows
                 .iter()
@@ -3075,6 +3085,70 @@ impl Shell {
             }
             for cell in emoji_grid.iter_mut() {
                 cell.slide_y = content_offset;
+            }
+        } else {
+            // Rows/cells that survived move from their old visual position.
+            // New rows follow the next surviving row when one exists (so
+            // filtering appends them below the moving group), otherwise the
+            // previous one, keeping the group moving together.
+            let remaining = 1.0 - transition;
+            let mut offsets: Vec<Option<f32>> = rows
+                .iter()
+                .map(|row| {
+                    self.outgoing_rows
+                        .iter()
+                        .find(|o| o.name == row.name && o.generic == row.generic)
+                        .map(|o| o.rect.y + o.slide_y - row.rect.y)
+                })
+                .collect();
+            let mut next = Vec::with_capacity(offsets.len());
+            let mut upcoming = None;
+            for offset in offsets.iter().rev() {
+                if offset.is_some() {
+                    upcoming = *offset;
+                }
+                next.push(upcoming);
+            }
+            next.reverse();
+            let mut previous = None;
+            for (i, offset) in offsets.iter_mut().enumerate() {
+                if offset.is_some() {
+                    previous = *offset;
+                } else {
+                    *offset = next[i].or(previous);
+                }
+                if let Some(dy) = *offset {
+                    rows[i].slide_y = dy * remaining;
+                }
+            }
+            let mut cells_offsets: Vec<Option<f32>> = emoji_grid
+                .iter()
+                .map(|cell| {
+                    self.outgoing_emoji
+                        .iter()
+                        .find(|o| o.emoji == cell.emoji)
+                        .map(|o| o.rect.y + o.slide_y - cell.rect.y)
+                })
+                .collect();
+            let mut next = Vec::with_capacity(cells_offsets.len());
+            let mut upcoming = None;
+            for offset in cells_offsets.iter().rev() {
+                if offset.is_some() {
+                    upcoming = *offset;
+                }
+                next.push(upcoming);
+            }
+            next.reverse();
+            let mut previous = None;
+            for (i, offset) in cells_offsets.iter_mut().enumerate() {
+                if offset.is_some() {
+                    previous = *offset;
+                } else {
+                    *offset = next[i].or(previous);
+                }
+                if let Some(dy) = *offset {
+                    emoji_grid[i].slide_y = dy * remaining;
+                }
             }
         }
         // Remember the currently visible state (including any in-flight
