@@ -279,6 +279,20 @@ pub struct Spring {
     time: Instant,
     delay_until: Option<Instant>,
     config: SpringConfig,
+    /// Distance-based stiffness multiplier captured on each retarget. Keeping
+    /// it fixed until the next retarget preserves analytic frame-rate
+    /// independence while letting far jumps snap into motion faster.
+    stiffness_scale: f32,
+}
+
+/// Stronger spring for targets further away; near targets keep the base feel.
+/// The scale stays modest and capped so far jumps stay visibly animated
+/// instead of snapping/teleporting.
+fn spring_distance_scale(distance: f32) -> f32 {
+    if !distance.is_finite() || distance <= 0.0 {
+        return 1.0;
+    }
+    (1.0 + distance * 0.008).min(2.5)
 }
 
 impl Spring {
@@ -290,6 +304,7 @@ impl Spring {
             time: Instant::now(),
             delay_until: None,
             config,
+            stiffness_scale: 1.0,
         }
     }
 
@@ -327,6 +342,7 @@ impl Spring {
         self.velocity = velocity;
         self.time = now;
         self.target = target;
+        self.stiffness_scale = spring_distance_scale((target - value).abs());
         self.delay_until = if delay > 0.0 {
             Some(now + Duration::from_secs_f32(delay))
         } else {
@@ -345,6 +361,7 @@ impl Spring {
         self.value = target;
         self.velocity = 0.0;
         self.target = target;
+        self.stiffness_scale = 1.0;
         self.delay_until = None;
         self.time = Instant::now();
     }
@@ -368,7 +385,7 @@ impl Spring {
         };
         let x0 = self.value - self.target;
         let v0 = self.velocity;
-        let omega0 = self.config.stiffness.sqrt();
+        let omega0 = (self.config.stiffness * self.stiffness_scale).sqrt();
         let zeta = self.config.damping;
         if (zeta - 1.0).abs() < 1e-4 {
             let e = (-omega0 * elapsed).exp();
@@ -4121,6 +4138,25 @@ mod tests {
         let v_b = b.value(now + Duration::from_millis(50));
         assert!((v_a - v_b).abs() < 0.05, "{v_a} vs {v_b}");
         assert!(a.active(now + Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn spring_strengthens_with_distance() {
+        assert_eq!(spring_distance_scale(0.0), 1.0);
+        assert!(spring_distance_scale(300.0) > spring_distance_scale(60.0));
+        assert!(spring_distance_scale(60.0) > 1.0);
+        let now = Instant::now();
+        let mut near = Spring::selection(0.0);
+        near.set(50.0, 0.2, now);
+        let mut far = Spring::selection(0.0);
+        far.set(300.0, 0.2, now);
+        let t = now + Duration::from_millis(25);
+        let near_progress = near.value(t) / 50.0;
+        let far_progress = far.value(t) / 300.0;
+        assert!(
+            far_progress > near_progress,
+            "far progress {far_progress} should beat near {near_progress}"
+        );
     }
 
     #[test]
