@@ -30,6 +30,7 @@ pub enum Mode {
     Calc,
     Emoji,
     Clipboard,
+    Wallpaper,
 }
 
 impl Mode {
@@ -39,6 +40,7 @@ impl Mode {
             Mode::Calc => "Calculate",
             Mode::Emoji => "Search emoji",
             Mode::Clipboard => "Search clipboard",
+            Mode::Wallpaper => "Search wallpapers",
             Mode::Menu => "Choose a tool",
         }
     }
@@ -56,6 +58,8 @@ pub enum EntryKind {
     MenuCalc,
     MenuEmoji,
     MenuClipboard,
+    MenuWallpaper,
+    Wallpaper,
 }
 
 #[derive(Clone, Debug)]
@@ -183,6 +187,7 @@ pub struct Launcher {
     pub apps: Vec<AppEntry>,
     pub emoji: Vec<EmojiEntry>,
     pub clipboard: Vec<ClipboardItem>,
+    pub wallpapers: Vec<crate::wallpaper::WallpaperEntry>,
     pub query: String,
     pub cursor: usize,
     anchor: Option<usize>,
@@ -209,6 +214,7 @@ impl Launcher {
             apps: Vec::new(),
             emoji: Vec::new(),
             clipboard: Vec::new(),
+            wallpapers: Vec::new(),
             query: String::new(),
             cursor: 0,
             anchor: None,
@@ -348,7 +354,7 @@ impl Launcher {
     /// Number of rows the tool menu always reserves, even while filtering, so
     /// typing in the tool list does not make the island jump up and down.
     pub fn tool_count() -> usize {
-        5
+        6
     }
 
     pub fn result_count(&self) -> usize {
@@ -540,13 +546,16 @@ impl Launcher {
             let is_calc = first == "calc" || first == "calculator";
             let is_emoji = first == "emoji" || first == "emojis";
             let is_clip = matches!(first.as_str(), "clipboard" | "clip" | "paste" | "clips");
-            if is_calc || is_emoji || is_clip {
+            let is_wallpaper = matches!(first.as_str(), "wallpaper" | "wallpapers" | "background");
+            if is_calc || is_emoji || is_clip || is_wallpaper {
                 if let Some(pos) = lower.find(char::is_whitespace) {
                     let rest = lower[pos..].trim_start().to_string();
                     self.mode = if is_calc {
                         Mode::Calc
                     } else if is_emoji {
                         Mode::Emoji
+                    } else if is_wallpaper {
+                        Mode::Wallpaper
                     } else {
                         Mode::Clipboard
                     };
@@ -578,6 +587,9 @@ impl Launcher {
 
     pub fn enter_mode(&mut self, mode: Mode) {
         self.mode = mode;
+        if mode == Mode::Wallpaper {
+            self.wallpapers = crate::wallpaper::scan();
+        }
         self.anchor = None;
         self.pending_action = None;
         self.query.clear();
@@ -1002,6 +1014,9 @@ impl Launcher {
             let clipboard = self.clipboard.clone();
             return clipboard_results(&clipboard, raw);
         }
+        if self.mode == Mode::Wallpaper {
+            return wallpaper_results(&self.wallpapers, raw);
+        }
         let lower = raw.trim_start().to_ascii_lowercase();
         let first = lower.split_whitespace().next().unwrap_or("");
         if first.is_empty() {
@@ -1053,8 +1068,12 @@ impl Launcher {
             EntryKind::MenuCalc => self.enter_mode(Mode::Calc),
             EntryKind::MenuEmoji => self.enter_mode(Mode::Emoji),
             EntryKind::MenuClipboard => self.enter_mode(Mode::Clipboard),
+            EntryKind::MenuWallpaper => self.enter_mode(Mode::Wallpaper),
             EntryKind::Calc | EntryKind::Emoji | EntryKind::Clipboard => {
                 copy_text(&entry.value);
+            }
+            EntryKind::Wallpaper => {
+                crate::wallpaper::apply(Path::new(&entry.value));
             }
             EntryKind::ClipboardImage => {
                 copy_image(&entry.value);
@@ -1113,6 +1132,7 @@ fn builtin_names(kind: EntryKind) -> &'static [&'static str] {
         EntryKind::MenuCalc => &["calc", "calculator"],
         EntryKind::MenuEmoji => &["emoji", "emojis"],
         EntryKind::MenuClipboard => &["clipboard", "clip", "paste", "clips"],
+        EntryKind::MenuWallpaper => &["wallpaper", "wallpapers", "background"],
         EntryKind::Shutdown => &["shutdown", "poweroff"],
         EntryKind::Reboot => &["reboot", "restart"],
         _ => &[],
@@ -1150,6 +1170,16 @@ fn builtin_commands() -> Vec<Entry> {
             app_index: None,
             clipboard_index: None,
             enter: Some(Mode::Clipboard),
+        },
+        Entry {
+            kind: EntryKind::MenuWallpaper,
+            name: "Wallpaper".into(),
+            generic: "Switch the desktop wallpaper".into(),
+            glyph: "\u{f03e}".into(),
+            value: String::new(),
+            app_index: None,
+            clipboard_index: None,
+            enter: Some(Mode::Wallpaper),
         },
         Entry {
             kind: EntryKind::Shutdown,
@@ -1296,6 +1326,34 @@ fn clipboard_results(data: &[ClipboardItem], raw: &str) -> Vec<Entry> {
                     enter: None,
                 })
             }
+        })
+        .collect()
+}
+
+fn wallpaper_results(data: &[crate::wallpaper::WallpaperEntry], raw: &str) -> Vec<Entry> {
+    let tokens: Vec<String> = raw
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .map(|s| s.to_string())
+        .collect();
+    data.iter()
+        .filter(|item| {
+            if tokens.is_empty() {
+                return true;
+            }
+            let haystack = format!("{} {} {}", item.name, item.filename, item.details)
+                .to_ascii_lowercase();
+            tokens.iter().all(|t| haystack.contains(t))
+        })
+        .map(|item| Entry {
+            kind: EntryKind::Wallpaper,
+            name: item.name.clone(),
+            generic: item.details.clone(),
+            glyph: "\u{f03e}".into(),
+            value: item.path.to_string_lossy().into_owned(),
+            app_index: None,
+            clipboard_index: None,
+            enter: None,
         })
         .collect()
 }
@@ -2336,6 +2394,50 @@ mod tests {
             clipboard_index: None,
             enter: None,
         }
+    }
+
+    #[test]
+    fn wallpaper_results_filter_by_name_filename_and_details() {
+        let entries = vec![
+            crate::wallpaper::WallpaperEntry {
+                path: PathBuf::from("/tmp/alpha.png"),
+                name: "alpha".into(),
+                filename: "alpha.png".into(),
+                details: "Current · 3840×2160 · PNG".into(),
+                current: true,
+            },
+            crate::wallpaper::WallpaperEntry {
+                path: PathBuf::from("/tmp/beta.jpg"),
+                name: "beta".into(),
+                filename: "beta.jpg".into(),
+                details: "1920×1080 · JPG".into(),
+                current: false,
+            },
+        ];
+        let names = |raw: &str| -> Vec<String> {
+            wallpaper_results(&entries, raw)
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect()
+        };
+        assert_eq!(names(""), vec!["alpha", "beta"]);
+        assert_eq!(names("ALPHA.PNG"), vec!["alpha"]);
+        assert_eq!(names("jpg"), vec!["beta"]);
+        assert_eq!(names("current"), vec!["alpha"]);
+        assert!(names("missing").is_empty());
+        let entry = &wallpaper_results(&entries, "beta")[0];
+        assert_eq!(entry.kind, EntryKind::Wallpaper);
+        assert_eq!(entry.value, "/tmp/beta.jpg");
+    }
+
+    #[test]
+    fn tool_menu_lists_wallpaper() {
+        let commands = builtin_commands();
+        assert_eq!(commands.len(), Launcher::tool_count());
+        assert!(commands
+            .iter()
+            .any(|entry| entry.kind == EntryKind::MenuWallpaper
+                && entry.enter == Some(Mode::Wallpaper)));
     }
 
     #[test]

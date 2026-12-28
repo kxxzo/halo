@@ -2833,6 +2833,7 @@ impl Shell {
             Mode::Calc => ("\u{f1ec}", true),
             Mode::Emoji => ("\u{f118}", true),
             Mode::Clipboard => ("\u{f0c5}", true),
+            Mode::Wallpaper => ("\u{f03e}", true),
         };
         let glyph_rect = Rect::new(
             field.x + 10.0,
@@ -3324,9 +3325,10 @@ impl Shell {
             None
         };
         let clipboard_empty = mode == Mode::Clipboard && self.launcher.results.is_empty();
+        let wallpaper_empty = mode == Mode::Wallpaper && self.launcher.results.is_empty();
         let empty_hint = if active
             && self.launcher.show_list()
-            && (clipboard_empty || !self.launcher.query.is_empty())
+            && (clipboard_empty || wallpaper_empty || !self.launcher.query.is_empty())
             && self.launcher.results.is_empty()
         {
             let text = if mode == Mode::Emoji {
@@ -3337,8 +3339,14 @@ impl Shell {
                 } else {
                     "No clipboard matches".to_string()
                 }
+            } else if mode == Mode::Wallpaper {
+                if self.launcher.query.trim().is_empty() {
+                    "No wallpapers in ~/Pictures/Wallpapers".to_string()
+                } else {
+                    "No wallpaper matches".to_string()
+                }
             } else if self.launcher.builtin_mode() {
-                "No match. Try calc, emoji, clipboard, shutdown or reboot".to_string()
+                "No match. Try calc, emoji, clipboard, wallpaper, shutdown or reboot".to_string()
             } else {
                 "Press Enter to search the web".to_string()
             };
@@ -3994,8 +4002,16 @@ impl Shell {
             splash.origin = origin;
         }
         let close = match entry.kind {
-            EntryKind::MenuCalc | EntryKind::MenuEmoji | EntryKind::MenuClipboard | EntryKind::App => false,
-            EntryKind::Calc | EntryKind::Emoji | EntryKind::Clipboard | EntryKind::ClipboardImage => true,
+            EntryKind::MenuCalc
+            | EntryKind::MenuEmoji
+            | EntryKind::MenuClipboard
+            | EntryKind::MenuWallpaper
+            | EntryKind::App => false,
+            EntryKind::Calc
+            | EntryKind::Emoji
+            | EntryKind::Clipboard
+            | EntryKind::ClipboardImage
+            | EntryKind::Wallpaper => true,
             // First activation only arms confirmation (keep the launcher open);
             // the second performs the action and closes.
             EntryKind::Shutdown | EntryKind::Reboot => before_pending == Some(entry.kind),

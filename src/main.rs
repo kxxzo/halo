@@ -12,6 +12,7 @@ mod text;
 mod theme;
 mod tray;
 mod volume;
+mod wallpaper;
 mod wayland;
 
 use std::sync::Arc;
