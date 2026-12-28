@@ -1170,7 +1170,8 @@ impl<'a> Painter<'a> {
             let saved = self.clip;
             if let Some(list_clip) = self.clip_to(launcher.list_rect) {
                 self.set_clip(Some(list_clip));
-                if let Some(highlight) = launcher.highlight {
+                if let Some(mut highlight) = launcher.highlight {
+                    highlight.y += launcher.content_offset;
                     self.fill_rect(
                         highlight,
                         launcher.highlight_radius,
@@ -1187,16 +1188,34 @@ impl<'a> Painter<'a> {
                         self.draw_launcher_row(row, row.alpha);
                     }
                 }
+                for cell in &launcher.outgoing_emoji {
+                    let a = cell.alpha.clamp(0.0, 1.0);
+                    if a <= 0.001 {
+                        continue;
+                    }
+                    let mut rect = cell.rect;
+                    rect.y += cell.slide_y;
+                    let cx = rect.x + rect.w / 2.0;
+                    let cy = rect.y + rect.h / 2.0;
+                    let color = if cell.selected {
+                        theme.primary
+                    } else {
+                        theme.on_surface
+                    };
+                    self.text_emoji_center(&cell.emoji, cx, cy, 28.0, color, a);
+                }
                 for cell in &launcher.emoji_grid {
                     let a = cell.alpha.clamp(0.0, 1.0);
                     if a <= 0.001 {
                         continue;
                     }
+                    let mut rect = cell.rect;
+                    rect.y += cell.slide_y;
                     if cell.hovered {
-                        self.fill_rect(cell.rect, 12.0, theme.hover().scale_alpha(a));
+                        self.fill_rect(rect, 12.0, theme.hover().scale_alpha(a));
                     }
-                    let cx = cell.rect.x + cell.rect.w / 2.0;
-                    let cy = cell.rect.y + cell.rect.h / 2.0;
+                    let cx = rect.x + rect.w / 2.0;
+                    let cy = rect.y + rect.h / 2.0;
                     let color = if cell.selected {
                         theme.primary
                     } else {

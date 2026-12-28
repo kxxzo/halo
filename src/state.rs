@@ -667,6 +667,8 @@ pub struct EmojiCellLayout {
     pub selected: bool,
     pub hovered: bool,
     pub alpha: f32,
+    /// Vertical offset while the content slides between views or reflows.
+    pub slide_y: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -686,8 +688,11 @@ pub struct LauncherLayout {
     pub emoji_name: Option<(String, Rect)>,
     pub list_rect: Rect,
     pub rows: Vec<RowLayout>,
-    /// Previous result rows fading out during a filter/view transition.
+    /// Previous content sliding out during a view switch.
     pub outgoing_rows: Vec<RowLayout>,
+    pub outgoing_emoji: Vec<EmojiCellLayout>,
+    /// Vertical offset applied to incoming content during a view slide.
+    pub content_offset: f32,
     /// Gliding selection highlight shared by rows and emoji cells.
     pub highlight: Option<Rect>,
     pub highlight_radius: f32,
@@ -858,7 +863,9 @@ pub struct Shell {
     pub art_path: String,
     last_row_sig: String,
     last_rows: Vec<RowLayout>,
+    last_emoji: Vec<EmojiCellLayout>,
     outgoing_rows: Vec<RowLayout>,
+    outgoing_emoji: Vec<EmojiCellLayout>,
     row_transition_at: Option<Instant>,
     /// Four springs (x, y, w, h) for the launcher selection highlight so
     /// arrow-key selection changes glide between rows/grid cells.
@@ -1021,7 +1028,9 @@ impl Shell {
             art_path: String::new(),
             last_row_sig: String::new(),
             last_rows: Vec::new(),
+            last_emoji: Vec::new(),
             outgoing_rows: Vec::new(),
+            outgoing_emoji: Vec::new(),
             row_transition_at: None,
             launcher_highlight: [Spring::selection(0.0); 4],
             launcher_highlight_target: None,
@@ -1836,7 +1845,9 @@ impl Shell {
         if surface == Surface::Launcher {
             self.last_row_sig.clear();
             self.last_rows.clear();
+            self.last_emoji.clear();
             self.outgoing_rows.clear();
+            self.outgoing_emoji.clear();
             self.row_transition_at = None;
             self.launcher_highlight_target = None;
             if !from_hover {
@@ -2909,6 +2920,7 @@ impl Shell {
                         selected: self.launcher.selected == i,
                         hovered: self.hover_action == Some(Action::LauncherRow(i)),
                         alpha: stagger_alpha(reveal, local, 0.02),
+                        slide_y: 0.0,
                     });
                 }
             } else {
@@ -3001,10 +3013,6 @@ impl Shell {
                 }
             }
         }
-        // Detect a view/filter result change and start the content transition
-        // immediately (same frame the launcher resize target updates). The
-        // previous rows fade out while new rows fade in; rows that survive the
-        // filter slide from their old position to the new one.
         let sig = format!(
             "{:?}|{}|{}",
             mode,
@@ -3018,48 +3026,61 @@ impl Shell {
                 .collect::<Vec<_>>()
                 .join("\x1f")
         );
+        // Any view or filter change slides the whole content block linearly:
+        // the outgoing results move up and out, the new results enter from
+        // below. Both stay fully opaque (no cross-fade), and the snapshot is
+        // taken after offsets are applied so rapid retargets resume smoothly.
         if self.surface == Surface::Launcher
+            && self.last_row_sig != sig
             && !self.last_row_sig.is_empty()
-            && sig != self.last_row_sig
-            && !self.last_rows.is_empty()
+            && (!self.last_rows.is_empty() || !self.last_emoji.is_empty())
+            && list_h > 0.0
         {
             self.outgoing_rows = std::mem::take(&mut self.last_rows);
+            self.outgoing_emoji = std::mem::take(&mut self.last_emoji);
             self.row_transition_at = Some(now);
         }
         self.last_row_sig = sig;
-        self.last_rows = rows.clone();
         let mut outgoing_rows = Vec::new();
+        let mut outgoing_emoji = Vec::new();
+        let mut content_offset = 0.0;
         let transition = self
             .row_transition_at
-            .map(|at| {
-                let t = (now.duration_since(at).as_secs_f32() / 0.20).clamp(0.0, 1.0);
-                m3_standard(t)
-            })
+            .map(|at| (now.duration_since(at).as_secs_f32() / 0.20).clamp(0.0, 1.0))
             .unwrap_or(1.0);
         if transition >= 0.999 {
             self.outgoing_rows.clear();
+            self.outgoing_emoji.clear();
             self.row_transition_at = None;
         } else {
+            let old_bottom = self
+                .outgoing_rows
+                .iter()
+                .map(|r| r.rect.y + r.rect.h)
+                .chain(self.outgoing_emoji.iter().map(|c| c.rect.y + c.rect.h))
+                .fold(list_y, f32::max);
+            let travel = (old_bottom - list_y).max(list_h).max(1.0);
+            let out_offset = -transition * travel;
+            content_offset = (1.0 - transition) * travel;
             for mut old in self.outgoing_rows.clone() {
-                old.alpha *= 1.0 - transition;
-                if old.alpha > 0.001 {
-                    outgoing_rows.push(old);
-                }
+                old.slide_y += out_offset;
+                outgoing_rows.push(old);
+            }
+            for mut old in self.outgoing_emoji.clone() {
+                old.slide_y += out_offset;
+                outgoing_emoji.push(old);
             }
             for row in rows.iter_mut() {
-                row.alpha *= transition;
-                if let Some(old) = self
-                    .outgoing_rows
-                    .iter()
-                    .find(|o| o.name == row.name && o.generic == row.generic)
-                {
-                    row.slide_y = (old.rect.y - row.rect.y) * (1.0 - transition);
-                }
+                row.slide_y = content_offset;
             }
             for cell in emoji_grid.iter_mut() {
-                cell.alpha *= transition;
+                cell.slide_y = content_offset;
             }
         }
+        // Remember the currently visible state (including any in-flight
+        // slide offset) so the next filter change can continue from it.
+        self.last_rows = rows.clone();
+        self.last_emoji = emoji_grid.clone();
         // Glide the selected-row / selected-emoji highlight between targets.
         let selected_rect = if active && self.launcher.show_list() {
             rows.iter()
@@ -3195,6 +3216,8 @@ impl Shell {
             list_rect: list,
             rows,
             outgoing_rows,
+            outgoing_emoji,
+            content_offset,
             highlight,
             highlight_radius,
             emoji_grid,
