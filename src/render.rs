@@ -1171,7 +1171,20 @@ impl<'a> Painter<'a> {
             if let Some(list_clip) = self.clip_to(launcher.list_rect) {
                 self.set_clip(Some(list_clip));
                 if let Some(mut highlight) = launcher.highlight {
-                    highlight.y += launcher.content_offset;
+                    let slide_y = launcher
+                        .rows
+                        .iter()
+                        .find(|row| row.selected)
+                        .map(|row| row.slide_y)
+                        .or_else(|| {
+                            launcher
+                                .emoji_grid
+                                .iter()
+                                .find(|cell| cell.selected)
+                                .map(|cell| cell.slide_y)
+                        })
+                        .unwrap_or(launcher.content_offset);
+                    highlight.y += slide_y;
                     self.fill_rect(
                         highlight,
                         launcher.highlight_radius,

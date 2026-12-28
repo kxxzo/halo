@@ -270,6 +270,12 @@ pub const MEDIA_MORPH_SPRING: SpringConfig = SpringConfig {
     damping: 0.9,
     stiffness: 600.0,
 };
+/// Launcher list scrolling needs to keep up with 25 Hz key repeat while still
+/// easing between rows, so it is stiffer than the selection highlight.
+pub const SCROLL_SPRING: SpringConfig = SpringConfig {
+    damping: 0.85,
+    stiffness: 2400.0,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Spring {
@@ -515,6 +521,9 @@ pub struct Anims {
     pub media_controls: Spring,
     /// Content reveals for list-style panels.
     pub launcher_reveal: Spring,
+    /// Animated launcher scroll position in pixels; follows the integer row
+    /// target so keyboard/wheel scrolling moves the content smoothly.
+    pub launcher_scroll: Spring,
     pub tray_reveal: Spring,
     pub hero: Spring,
     pub hero_opacity: Spring,
@@ -542,6 +551,7 @@ impl Anims {
             media_reveal: Spring::opacity(0.0),
             media_controls: Spring::opacity(0.0),
             launcher_reveal: Spring::opacity(0.0),
+            launcher_scroll: Spring::new(SCROLL_SPRING, 0.0),
             tray_reveal: Spring::opacity(0.0),
             hero: Spring::new(MEDIA_MORPH_SPRING, 0.0),
             hero_opacity: Spring::opacity(0.0),
@@ -574,6 +584,7 @@ impl Anims {
         self.media_reveal.step(now);
         self.media_controls.step(now);
         self.launcher_reveal.step(now);
+        self.launcher_scroll.step(now);
         self.tray_reveal.step(now);
         self.hero.step(now);
         self.hero_opacity.step(now);
@@ -598,6 +609,7 @@ impl Anims {
             || self.media_reveal.active(now)
             || self.media_controls.active(now)
             || self.launcher_reveal.active(now)
+            || self.launcher_scroll.active(now)
             || self.tray_reveal.active(now)
             || self.hero.active(now)
             || self.hero_opacity.active(now)
@@ -1906,6 +1918,7 @@ impl Shell {
                 self.anims.control_morph.jump(0.0);
             }
             self.launcher.reset();
+            self.anims.launcher_scroll.jump(0.0);
             self.reset_caret(Instant::now());
             self.caret_visible = true;
         } else if surface != Surface::Launcher {
@@ -2933,11 +2946,36 @@ impl Shell {
         };
         let list = Rect::new(x + INSET, list_y, w - 2.0 * INSET, list_h);
         let emoji_cols = self.emoji_columns();
+        let sig = format!(
+            "{:?}#{:x}",
+            mode,
+            if shown && self.launcher.show_list() {
+                launcher_content_hash(mode, &self.launcher.results)
+            } else {
+                0
+            }
+        );
+        let content_changed = self.surface == Surface::Launcher
+            && self.last_mode.is_some()
+            && self.last_row_sig != sig
+            && (!self.last_rows.is_empty() || !self.last_emoji.is_empty())
+            && list_h > 0.0;
+        let scroll_step = ITEM_HEIGHT + ITEM_SPACING;
+        if self.surface == Surface::Launcher && shown && self.launcher.show_list() {
+            let target_scroll = self.launcher.scroll * scroll_step;
+            if content_changed || self.last_mode.is_none() {
+                self.anims.launcher_scroll.jump(target_scroll);
+            } else {
+                self.anims
+                    .launcher_scroll
+                    .set(target_scroll, self.motion(1.0), now);
+            }
+        }
+        let scroll = self.anims.launcher_scroll.value(now) / scroll_step;
         let mut rows = Vec::new();
         let mut emoji_grid = Vec::new();
         if shown && self.launcher.show_list() {
             let results = &self.launcher.results;
-            let scroll = self.launcher.scroll;
             if mode == Mode::Emoji {
                 let grid_w = emoji_cols as f32 * EMOJI_CELL
                     + (emoji_cols.saturating_sub(1)) as f32 * EMOJI_GAP;
@@ -3063,26 +3101,12 @@ impl Shell {
                 }
             }
         }
-        let sig = format!(
-            "{:?}#{:x}",
-            mode,
-            if shown && self.launcher.show_list() {
-                launcher_content_hash(mode, &self.launcher.results)
-            } else {
-                0
-            }
-        );
         // View switches slide the whole content block linearly (outgoing
         // upward, incoming from below) with no opacity fade. Filter changes
         // keep the same list in place and slide surviving rows/cells from
         // their old positions to their new slots, also linearly and opaque.
         let view_change = self.last_mode.is_some_and(|m| m != mode);
-        if self.surface == Surface::Launcher
-            && self.last_mode.is_some()
-            && self.last_row_sig != sig
-            && (!self.last_rows.is_empty() || !self.last_emoji.is_empty())
-            && list_h > 0.0
-        {
+        if content_changed {
             self.outgoing_rows = std::mem::take(&mut self.last_rows);
             self.outgoing_emoji = std::mem::take(&mut self.last_emoji);
             self.row_transition_at = Some(now);
@@ -3219,8 +3243,22 @@ impl Shell {
                         spring.jump(value);
                     }
                 } else {
-                    for (spring, value) in self.launcher_highlight.iter_mut().zip(vals) {
-                        spring.set(value, 0.2, now);
+                    let scroll_animating = (self.anims.launcher_scroll.value(now)
+                        - self.anims.launcher_scroll.target)
+                        .abs()
+                        > 0.01;
+                    for (i, (spring, value)) in
+                        self.launcher_highlight.iter_mut().zip(vals).enumerate()
+                    {
+                        // While the list is scrolling, the selected row itself
+                        // already moves with the scroll spring. Pinning the
+                        // highlight's vertical position to that row avoids a
+                        // second spring lag that would pull it off the row.
+                        if i == 1 && scroll_animating {
+                            spring.jump(value);
+                        } else {
+                            spring.set(value, 0.2, now);
+                        }
                     }
                 }
                 self.launcher_highlight_target = Some(target);
@@ -3252,8 +3290,9 @@ impl Shell {
                 let ratio = shown as f32 / total_units as f32;
                 let track_h = list_h;
                 let thumb_h = (track_h * ratio).max(24.0);
+                let scroll_now = self.anims.launcher_scroll.value(now) / scroll_step;
                 let frac = if max_scroll > 0.0 {
-                    (self.launcher.scroll / max_scroll).clamp(0.0, 1.0)
+                    (scroll_now / max_scroll).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
@@ -3851,16 +3890,21 @@ impl Shell {
             Keysym::Right if ctrl => self.launcher.move_word(1, shift),
             // In the emoji picker plain arrow keys navigate the grid; Ctrl+
             // arrows still move the text cursor through the search query.
-            Keysym::Left if emoji_mode => self.emoji_move(-1, 0),
-            Keysym::Right if emoji_mode => self.emoji_move(1, 0),
+            Keysym::Left if emoji_mode => self.emoji_move(-1, 0, now),
+            Keysym::Right if emoji_mode => self.emoji_move(1, 0, now),
             Keysym::Left => self.launcher.move_cursor(-1, shift),
             Keysym::Right => self.launcher.move_cursor(1, shift),
             Keysym::Home => self.launcher.move_home(shift),
             Keysym::End => self.launcher.move_end(shift),
-            Keysym::Up if emoji_mode => self.emoji_move(0, -1),
-            Keysym::Down if emoji_mode => self.emoji_move(0, 1),
-            Keysym::Up => self.launcher.move_selection(-1, self.launcher_visible_rows()),
-            Keysym::Down => self.launcher.move_selection(1, self.launcher_visible_rows()),
+            Keysym::Up if emoji_mode => self.emoji_move(0, -1, now),
+            Keysym::Down if emoji_mode => self.emoji_move(0, 1, now),
+            Keysym::Up if !self.launcher_scroll_busy(now) => {
+                self.launcher.move_selection(-1, self.launcher_visible_rows())
+            }
+            Keysym::Down if !self.launcher_scroll_busy(now) => {
+                self.launcher.move_selection(1, self.launcher_visible_rows())
+            }
+            Keysym::Up | Keysym::Down => {}
             Keysym::Return | Keysym::KP_Enter => self.launcher_activate(now),
             Keysym::Tab => {
                 if let Some(entry) = self.launcher.selected_entry().cloned() {
@@ -3898,10 +3942,22 @@ impl Shell {
         self.dirty = true;
     }
 
-    fn emoji_move(&mut self, dx: i32, dy: i32) {
+    fn emoji_move(&mut self, dx: i32, dy: i32, now: Instant) {
+        if dy != 0 && self.launcher_scroll_busy(now) {
+            return;
+        }
         let cols = self.emoji_columns();
         let visible = self.launcher_rows();
         self.launcher.move_grid(dx, dy, cols, visible);
+    }
+
+    /// True while the launcher's scroll spring is still catching up with the
+    /// target row. Repeated arrow navigation waits for the current row to
+    /// finish settling instead of stacking up a backlog of unseen rows.
+    fn launcher_scroll_busy(&self, now: Instant) -> bool {
+        let step = ITEM_HEIGHT + ITEM_SPACING;
+        let animated = self.anims.launcher_scroll.value(now) / step;
+        (self.launcher.scroll - animated).abs() > 0.02
     }
 
     fn launcher_activate(&mut self, now: Instant) {
