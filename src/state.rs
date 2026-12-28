@@ -438,6 +438,33 @@ impl Spring {
     }
 }
 
+/// Stable hash of the launcher's full result list (independent of scroll
+/// window), so scrolling while holding a key does not retrigger a content
+/// transition on every repeat event.
+fn launcher_content_hash(mode: Mode, results: &[crate::launcher::Entry]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut mix = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(&[mode as u8]);
+    mix(&(results.len() as u64).to_le_bytes());
+    for entry in results {
+        mix(&[entry.kind as u8]);
+        mix(entry.name.as_bytes());
+        mix(&[0]);
+        mix(entry.generic.as_bytes());
+        mix(&[0]);
+        mix(entry.glyph.as_bytes());
+        mix(&[0]);
+        mix(entry.value.as_bytes());
+        mix(&[0xff]);
+    }
+    hash
+}
+
 /// Alpha for item index in a fading list. The first row follows the reveal
 /// directly; later rows arrive a little behind it, and every row reaches 1.0
 /// when the reveal reaches 1.0.
@@ -3020,17 +3047,13 @@ impl Shell {
             }
         }
         let sig = format!(
-            "{:?}|{}|{}",
+            "{:?}#{:x}",
             mode,
-            rows.iter()
-                .map(|r| format!("{}:{}", r.name, r.generic))
-                .collect::<Vec<_>>()
-                .join("\x1f"),
-            emoji_grid
-                .iter()
-                .map(|c| c.emoji.as_str())
-                .collect::<Vec<_>>()
-                .join("\x1f")
+            if shown && self.launcher.show_list() {
+                launcher_content_hash(mode, &self.launcher.results)
+            } else {
+                0
+            }
         );
         // View switches slide the whole content block linearly (outgoing
         // upward, incoming from below) with no opacity fade. Filter changes
