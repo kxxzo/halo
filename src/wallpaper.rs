@@ -214,6 +214,32 @@ pub fn apply(path: &Path) {
     let _ = tx.send(path.to_path_buf());
 }
 
+fn spawn_palette_generator(path: &Path) -> Option<std::process::Child> {
+    let candidates = [
+        OsString::from("spectrum"),
+        crate::config::home()
+            .join(".local/bin/spectrum")
+            .into_os_string(),
+        OsString::from("iris"),
+    ];
+    for program in candidates {
+        if let Ok(child) = Command::new(&program)
+            .arg("--image")
+            .arg(path)
+            .arg("--glass")
+            .arg("--dark")
+            .arg("1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            return Some(child);
+        }
+    }
+    None
+}
+
 fn apply_blocking(path: &Path) {
     let path = canonical_or_self(path);
     if !path.is_file() {
@@ -227,17 +253,7 @@ fn apply_blocking(path: &Path) {
 
     // Start the palette extraction immediately so the shell and other
     // consumers receive the new theme while the wallpaper is still animating.
-    let mut iris_child = Command::new("iris")
-        .arg("--image")
-        .arg(&path)
-        .arg("--glass")
-        .arg("--dark")
-        .arg("1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok();
+    let mut palette_child = spawn_palette_generator(&path);
 
     let outputs = wait_for_awww();
     let seed = SystemTime::now()
@@ -272,7 +288,7 @@ fn apply_blocking(path: &Path) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    if let Some(child) = iris_child.as_mut() {
+    if let Some(child) = palette_child.as_mut() {
         let _ = child.wait();
     }
 }

@@ -193,6 +193,74 @@ struct PaletteJson {
     red: Option<String>,
     green: Option<String>,
     yellow: Option<String>,
+    m3: Option<M3Json>,
+}
+
+/// Material 3 role block emitted by Spectrum under `colors.json`'s `m3` key.
+/// Older iris palettes omit it; in that case Halo derives roles as before.
+#[derive(Deserialize)]
+struct M3Json {
+    primary: Option<String>,
+    on_primary: Option<String>,
+    primary_container: Option<String>,
+    on_primary_container: Option<String>,
+    secondary_container: Option<String>,
+    on_secondary_container: Option<String>,
+    surface_container_lowest: Option<String>,
+    surface_container_low: Option<String>,
+    surface_container: Option<String>,
+    surface_container_high: Option<String>,
+    surface_container_highest: Option<String>,
+    on_surface: Option<String>,
+    on_surface_variant: Option<String>,
+    outline: Option<String>,
+    outline_variant: Option<String>,
+    inverse_surface: Option<String>,
+    inverse_on_surface: Option<String>,
+    inverse_primary: Option<String>,
+    error: Option<String>,
+    scrim: Option<String>,
+}
+
+impl M3Json {
+    fn apply(&self, theme: &mut Theme) -> bool {
+        let mut any = false;
+        macro_rules! apply {
+            ($($field:ident),+ $(,)?) => {
+                $(
+                    if let Some(hex) = &self.$field {
+                        if let Some(color) = Rgba::from_hex(hex, 255) {
+                            theme.$field = color;
+                            any = true;
+                        }
+                    }
+                )+
+            };
+        }
+        apply!(
+            primary,
+            on_primary,
+            primary_container,
+            on_primary_container,
+            secondary_container,
+            on_secondary_container,
+            surface_container_lowest,
+            surface_container_low,
+            surface_container,
+            surface_container_high,
+            surface_container_highest,
+            on_surface,
+            on_surface_variant,
+            outline,
+            outline_variant,
+            inverse_surface,
+            inverse_on_surface,
+            inverse_primary,
+            error,
+            scrim,
+        );
+        any
+    }
 }
 
 impl Theme {
@@ -298,6 +366,7 @@ pub fn colors_qml_path() -> PathBuf {
 pub fn load() -> Theme {
     let mut theme = Theme::default();
     let mut loaded_palette = false;
+    let mut loaded_m3 = false;
     if let Some(text) = crate::config::read_regular_text(&colors_path(), 1024 * 1024) {
         if let Ok(pal) = serde_json::from_str::<PaletteJson>(&text) {
             loaded_palette = true;
@@ -316,6 +385,9 @@ pub fn load() -> Theme {
             set(&mut theme.red, &pal.red);
             set(&mut theme.green, &pal.green);
             set(&mut theme.yellow, &pal.yellow);
+            if let Some(m3) = &pal.m3 {
+                loaded_m3 = m3.apply(&mut theme);
+            }
         }
     }
     // The generated Qt palette carries the exact translucent pill fill. Read it
@@ -336,11 +408,13 @@ pub fn load() -> Theme {
         }
     }
     theme.bgs = bgs;
-    // Always re-derive M3 roles after palette overrides (also brings the
-    // default theme through the same derivation path).
-    theme.derive_m3();
-    if loaded_palette {
-        theme.on_surface = theme.fg;
+    // Prefer the true HCT-derived Material 3 roles emitted by Spectrum. Fall
+    // back to the legacy HSL-derived approximation for iris / bare palettes.
+    if !loaded_m3 {
+        theme.derive_m3();
+        if loaded_palette {
+            theme.on_surface = theme.fg;
+        }
     }
     theme
 }
