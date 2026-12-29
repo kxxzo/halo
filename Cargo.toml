@@ -33,7 +33,9 @@ libloading = "0.8"
 
 [profile.release]
 opt-level = 3
-lto = "fat"
-codegen-units = 1
+# Thin LTO with the default CGU count keeps release builds fast on a laptop
+# while retaining almost all of fat LTO's runtime performance.
+lto = "thin"
+codegen-units = 16
 panic = "abort"
 strip = true
