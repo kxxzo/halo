@@ -1647,6 +1647,23 @@ impl<'a> Painter<'a> {
         let theme = self.theme;
         let reveal = layout.wallpaper_reveal.clamp(0.0, 1.0);
         let saved = self.clip;
+        // Visible card strip clipped to a rounded rectangle so the peeking
+        // left/right wallpapers get rounded outer corners instead of square
+        // cuts at the viewport edge.
+        let card_strip = Rect::new(
+            wallpaper.viewport.x,
+            wallpaper.highlight.y,
+            wallpaper.viewport.w,
+            wallpaper.highlight.h,
+        );
+        let rounded = self.local(card_strip);
+        let round_clip = (
+            rounded.x,
+            rounded.y,
+            rounded.w,
+            rounded.h,
+            crate::state::WALLPAPER_RADIUS,
+        );
         if let Some(clip) = self.clip_to(wallpaper.viewport) {
             self.set_clip(Some(clip));
             for card in &wallpaper.cards {
@@ -1659,13 +1676,14 @@ impl<'a> Painter<'a> {
                         .cached_image(&card.path, crate::wallpaper::THUMB_TARGET)
                 {
                     let r = self.local(card.rect);
-                    images::draw_image_cover(
+                    images::draw_image_cover_rounded_clip(
                         &mut self.pix,
                         &img,
                         (r.x, r.y, r.w, r.h),
                         WALLPAPER_RADIUS,
                         a,
                         self.clip,
+                        round_clip,
                     );
                 } else {
                     self.fill_rect(

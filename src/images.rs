@@ -380,7 +380,7 @@ impl ImageStore {
                 // Still animating: paint straight into the surface and avoid
                 // allocating a throwaway sprite for a geometry used once.
                 self.hero_pending = Some(key);
-                draw_image_mode(dst, img, rect, radius, alpha, clip, true, dim);
+                draw_image_mode(dst, img, rect, radius, alpha, clip, true, dim, None);
                 return;
             }
             let Some(mut sprite) = Pixmap::new(iw, ih) else {
@@ -395,6 +395,7 @@ impl ImageStore {
                 None,
                 true,
                 dim,
+                None,
             );
             self.hero_sprite = Some(HeroSprite { key, pixmap: sprite });
             self.hero_pending = None;
@@ -1043,7 +1044,7 @@ pub fn draw_image(
     alpha: f32,
     clip: Clip,
 ) {
-    draw_image_mode(dst, img, rect, radius, alpha, clip, false, 0.0);
+    draw_image_mode(dst, img, rect, radius, alpha, clip, false, 0.0, None);
 }
 
 /// Draw an image with `PreserveAspectCrop` semantics (fill the whole rect and
@@ -1057,7 +1058,33 @@ pub fn draw_image_cover(
     alpha: f32,
     clip: Clip,
 ) {
-    draw_image_mode(dst, img, rect, radius, alpha, clip, true, 0.0);
+    draw_image_mode(dst, img, rect, radius, alpha, clip, true, 0.0, None);
+}
+
+/// `draw_image_cover` with an additional rounded-rectangle mask
+/// `(x, y, w, h, radius)` used to round the clipped edges of the peeking
+/// wallpaper carousel cards.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_image_cover_rounded_clip(
+    dst: &mut PixmapMut,
+    img: &DecodedImage,
+    rect: (f32, f32, f32, f32),
+    radius: f32,
+    alpha: f32,
+    clip: Clip,
+    round_clip: (f32, f32, f32, f32, f32),
+) {
+    draw_image_mode(
+        dst,
+        img,
+        rect,
+        radius,
+        alpha,
+        clip,
+        true,
+        0.0,
+        Some(round_clip),
+    );
 }
 
 /// Album-art variant with an animated paused-state effect. `dim` runs from 0
@@ -1072,9 +1099,29 @@ pub fn draw_image_cover_dim(
     clip: Clip,
     dim: f32,
 ) {
-    draw_image_mode(dst, img, rect, radius, alpha, clip, true, dim.clamp(0.0, 1.0));
+    draw_image_mode(dst, img, rect, radius, alpha, clip, true, dim.clamp(0.0, 1.0), None);
 }
 
+/// Antialiased coverage (0..1) of a pixel centre inside a rounded rectangle.
+fn rounded_clip_coverage(px: f32, py: f32, clip: (f32, f32, f32, f32, f32)) -> f32 {
+    let (x, y, w, h, r) = clip;
+    if w <= 0.0 || h <= 0.0 {
+        return 0.0;
+    }
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    // Straight middle bands are fully inside; skip the SDF work there.
+    if (px >= x + r && px <= x + w - r && py >= y && py <= y + h)
+        || (py >= y + r && py <= y + h - r && px >= x && px <= x + w)
+    {
+        return 1.0;
+    }
+    let qx = (px - (x + w * 0.5)).abs() - (w * 0.5 - r);
+    let qy = (py - (y + h * 0.5)).abs() - (h * 0.5 - r);
+    let dist = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+    (0.5 - dist).clamp(0.0, 1.0)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_image_mode(
     dst: &mut PixmapMut,
     img: &DecodedImage,
@@ -1084,6 +1131,7 @@ fn draw_image_mode(
     clip: Clip,
     cover: bool,
     dim: f32,
+    round_clip: Option<(f32, f32, f32, f32, f32)>,
 ) {
     let (dx, dy, dw, dh) = rect;
     if !dx.is_finite()
@@ -1202,12 +1250,24 @@ fn draw_image_mode(
             if px < 0 || px >= dst_w || px < cx0 || px >= cx1 {
                 continue;
             }
-            let cover = match mask_data {
+            let mut cover = match mask_data {
                 Some(m) => m[(row * iw + col) as usize] as u32,
                 None => 255,
             };
             if cover == 0 {
                 continue;
+            }
+            if let Some(rounded) = round_clip {
+                let cov = rounded_clip_coverage(px as f32 + 0.5, py as f32 + 0.5, rounded);
+                if cov <= 0.0 {
+                    continue;
+                }
+                if cov < 1.0 {
+                    cover = ((cover as f32 * cov).round() as u32).min(255);
+                    if cover == 0 {
+                        continue;
+                    }
+                }
             }
             let u = (sx0 + (col as f32 + 0.5) * du - 0.5).clamp(0.0, max_x);
             let sx0i = u.floor() as usize;

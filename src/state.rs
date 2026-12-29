@@ -292,10 +292,11 @@ pub const SCROLL_SPRING: SpringConfig = SpringConfig {
     damping: 0.85,
     stiffness: 2400.0,
 };
-/// Wallpaper carousel slide between centered cards.
+/// Wallpaper carousel slide between centered cards. Critically damped so
+/// card switches settle smoothly without overshooting or bouncing.
 pub const CAROUSEL_SPRING: SpringConfig = SpringConfig {
-    damping: 0.85,
-    stiffness: 1400.0,
+    damping: 1.0,
+    stiffness: 1700.0,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -4572,6 +4573,22 @@ pub fn format_time(seconds: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carousel_spring_settles_without_bounce() {
+        assert_eq!(CAROUSEL_SPRING.damping, 1.0);
+        let now = Instant::now();
+        let mut slide = Spring::new(CAROUSEL_SPRING, 0.0);
+        slide.set(1.0, 0.28, now);
+        assert!(slide.active(now + Duration::from_millis(100)));
+        for ms in (0..=400).step_by(5) {
+            let value = slide.value(now + Duration::from_millis(ms));
+            assert!(value <= 1.0001, "overshot to {value} at {ms}ms");
+            assert!(value >= -0.0001, "rebounded to {value} at {ms}ms");
+        }
+        assert!(!slide.active(now + Duration::from_millis(350)));
+        assert!((slide.value(now + Duration::from_millis(400)) - 1.0).abs() < 1e-4);
+    }
 
     #[test]
     fn spring_configs_match_animation_groups() {
