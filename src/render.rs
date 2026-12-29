@@ -1228,17 +1228,19 @@ impl<'a> Painter<'a> {
                         })
                         .unwrap_or(launcher.content_offset);
                     highlight.y += slide_y;
-                    let list = launcher.list_rect;
-                    highlight.w = highlight.w.clamp(0.0, list.w);
-                    highlight.h = highlight.h.clamp(0.0, list.h);
-                    highlight.y = highlight.y.clamp(
-                        list.y,
-                        (list.y + list.h - highlight.h).max(list.y),
-                    );
-                    highlight.x = highlight.x.clamp(
-                        list.x,
-                        (list.x + list.w - highlight.w).max(list.x),
-                    );
+                    if !wallpaper_selected {
+                        let list = launcher.list_rect;
+                        highlight.w = highlight.w.clamp(0.0, list.w);
+                        highlight.h = highlight.h.clamp(0.0, list.h);
+                        highlight.y = highlight.y.clamp(
+                            list.y,
+                            (list.y + list.h - highlight.h).max(list.y),
+                        );
+                        highlight.x = highlight.x.clamp(
+                            list.x,
+                            (list.x + list.w - highlight.w).max(list.x),
+                        );
+                    }
                     if !wallpaper_selected {
                         self.fill_rect(
                             highlight,
