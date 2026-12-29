@@ -1,5 +1,6 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -91,6 +92,10 @@ pub const NOTIF_META_PX: f32 = 12.0;
 pub const EMOJI_CELL: f32 = 48.0;
 pub const EMOJI_GAP: f32 = 8.0;
 pub const EMOJI_STEP: f32 = EMOJI_CELL + EMOJI_GAP;
+/// Wallpaper grid metrics: large 16:9 preview tiles, three across by default.
+pub const WALLPAPER_GAP: f32 = 8.0;
+pub const WALLPAPER_RADIUS: f32 = 12.0;
+const WALLPAPER_MIN_COL_WIDTH: f32 = 160.0;
 pub const MEDIA_SLIDER_H: f32 = 18.0;
 pub const MEDIA_CONTROLS_H: f32 = 36.0;
 
@@ -718,7 +723,11 @@ pub struct RowLayout {
 #[derive(Clone, Debug)]
 pub struct EmojiCellLayout {
     pub rect: Rect,
+    /// Stable identity used to slide surviving cells on filter reflow.
+    pub key: String,
     pub emoji: String,
+    /// Wallpaper preview path; when set the cell paints a picture instead.
+    pub image: Option<String>,
     pub selected: bool,
     pub alpha: f32,
     /// Vertical offset while the content slides between views or reflows.
@@ -927,6 +936,12 @@ pub struct Shell {
     /// arrow-key selection changes glide between rows/grid cells.
     launcher_highlight: [Spring; 4],
     launcher_highlight_target: Option<Rect>,
+    /// Debounced live wallpaper preview while hovering the wallpaper grid.
+    wallpaper_pending: Option<(PathBuf, Instant)>,
+    /// Path last applied through the wallpaper grid, so Enter/hover don't
+    /// re-apply the same image needlessly.
+    wallpaper_previewed: Option<String>,
+    wallpaper_requested: HashSet<PathBuf>,
     /// True when the previous tick had tweens running, so the first tick
     /// after they finish paints one final exact-target frame.
     was_animating: bool,
@@ -1092,6 +1107,9 @@ impl Shell {
             row_transition_at: None,
             launcher_highlight: [Spring::selection(0.0); 4],
             launcher_highlight_target: None,
+            wallpaper_pending: None,
+            wallpaper_previewed: None,
+            wallpaper_requested: HashSet::new(),
             was_animating: false,
             dirty: true,
         };
@@ -1296,6 +1314,85 @@ impl Shell {
         ((width + EMOJI_GAP) / EMOJI_STEP).floor().max(1.0) as usize
     }
 
+    /// Wallpaper grid geometry: `(columns, cell_width, cell_height)`. Cells
+    /// are large 16:9 previews that stretch to fill the launcher width.
+    fn wallpaper_grid(&self) -> (usize, f32, f32) {
+        let width = (self.cfg.launcher.width as f32 - 2.0 * INSET).max(1.0);
+        let cols = ((width + WALLPAPER_GAP) / (WALLPAPER_MIN_COL_WIDTH + WALLPAPER_GAP))
+            .floor()
+            .max(1.0) as usize;
+        let cell_w =
+            ((width - (cols.saturating_sub(1) as f32) * WALLPAPER_GAP) / cols as f32).max(1.0);
+        let cell_h = (cell_w * 9.0 / 16.0).round().max(1.0);
+        (cols, cell_w, cell_h)
+    }
+
+    fn request_wallpaper_thumb(&mut self, path: &str) {
+        if path.is_empty()
+            || self.images.has_cached(path, crate::wallpaper::THUMB_TARGET)
+        {
+            return;
+        }
+        let key = PathBuf::from(path);
+        if !self.wallpaper_requested.insert(key.clone()) {
+            return;
+        }
+        crate::wallpaper::request_thumbnail(&key, self.tx.clone());
+    }
+
+    fn schedule_wallpaper_preview(&mut self, now: Instant) {
+        if self.launcher.mode != Mode::Wallpaper {
+            return;
+        }
+        let Some(path) = self.launcher.selected_entry().map(|e| e.value.clone()) else {
+            self.wallpaper_pending = None;
+            return;
+        };
+        if self.wallpaper_previewed.as_deref() == Some(path.as_str()) {
+            self.wallpaper_pending = None;
+            return;
+        }
+        let key = PathBuf::from(path);
+        if self
+            .wallpaper_pending
+            .as_ref()
+            .is_some_and(|(pending, _)| pending == &key)
+        {
+            return;
+        }
+        self.wallpaper_pending = Some((key, now + Duration::from_millis(90)));
+    }
+
+    fn wallpaper_visible_rows(&self) -> usize {
+        let (_, _, cell_h) = self.wallpaper_grid();
+        let avail = self.cfg.general.window_height as f32
+            - self.top_margin()
+            - self.bar_height()
+            - self.launcher_search_height()
+            - SEARCH_LIST_GAP
+            - BOTTOM_INSET
+            - 4.0;
+        let fit = ((avail + WALLPAPER_GAP) / (cell_h + WALLPAPER_GAP))
+            .floor()
+            .max(1.0) as usize;
+        fit.min(self.max_rows()).max(1)
+    }
+
+    fn launcher_grid_columns(&self) -> Option<usize> {
+        match self.launcher.mode {
+            Mode::Emoji => Some(self.emoji_columns()),
+            Mode::Wallpaper => Some(self.wallpaper_grid().0),
+            _ => None,
+        }
+    }
+
+    fn launcher_scroll_step(&self) -> f32 {
+        match self.launcher.mode {
+            Mode::Wallpaper => self.wallpaper_grid().2 + WALLPAPER_GAP,
+            _ => ITEM_HEIGHT + ITEM_SPACING,
+        }
+    }
+
     fn launcher_rows(&self) -> usize {
         let visible = self.launcher_visible_rows();
         match self.launcher.mode {
@@ -1307,13 +1404,24 @@ impl Shell {
                 let rows = (count + cols - 1) / cols;
                 rows.clamp(1, visible)
             }
+            Mode::Wallpaper => {
+                let cols = self.wallpaper_grid().0;
+                let count = self.launcher.result_count();
+                let rows = (count + cols - 1) / cols;
+                rows.clamp(1, self.wallpaper_visible_rows())
+            }
             _ => self.launcher.result_count().clamp(1, visible),
         }
     }
 
     fn launcher_list_height(&self) -> f32 {
         let rows = self.launcher_rows() as f32;
-        rows * ITEM_HEIGHT + (rows - 1.0).max(0.0) * ITEM_SPACING
+        if self.launcher.mode == Mode::Wallpaper {
+            let cell_h = self.wallpaper_grid().2;
+            rows * cell_h + (rows - 1.0).max(0.0) * WALLPAPER_GAP
+        } else {
+            rows * ITEM_HEIGHT + (rows - 1.0).max(0.0) * ITEM_SPACING
+        }
     }
 
     fn launcher_height(&self) -> f32 {
@@ -1763,6 +1871,14 @@ impl Shell {
                 self.launcher.add_clipboard(data);
                 self.dirty = true;
             }
+            AppEvent::WallpaperThumb { path, image } => {
+                self.images.insert_thumbnail(
+                    &path,
+                    crate::wallpaper::THUMB_TARGET,
+                    image,
+                );
+                self.dirty = true;
+            }
             AppEvent::Tick => {}
         }
     }
@@ -1946,6 +2062,7 @@ impl Shell {
         self.active_tray = None;
         self.tray_anchor = 0.0;
         self.drag = Drag::None;
+        self.wallpaper_pending = None;
         self.dirty = true;
     }
 
@@ -1983,6 +2100,21 @@ impl Shell {
         self.anims.step(now);
         for spring in self.launcher_highlight.iter_mut() {
             spring.step(now);
+        }
+        if self.surface != Surface::Launcher || self.launcher.mode != Mode::Wallpaper {
+            self.wallpaper_pending = None;
+        } else if self
+            .wallpaper_pending
+            .as_ref()
+            .is_some_and(|(_, due)| now >= *due)
+        {
+            if let Some((path, _)) = self.wallpaper_pending.take() {
+                let text = path.to_string_lossy().into_owned();
+                if self.wallpaper_previewed.as_deref() != Some(text.as_str()) {
+                    self.wallpaper_previewed = Some(text);
+                    crate::wallpaper::apply(&path);
+                }
+            }
         }
         let was_dirty = self.dirty;
         self.dirty = false;
@@ -2036,6 +2168,7 @@ impl Shell {
             && self.closing.is_none()
             && self.menu_close_at.is_none()
             && self.osd.is_none()
+            && self.wallpaper_pending.is_none()
             && self.launcher.splash.is_none();
         if quiescent {
             let minute = chrono::Local::now().timestamp() / 60;
@@ -2827,6 +2960,15 @@ impl Shell {
         let field = Self::lerp_rect(search_rect, volume_rect, layout.control_morph);
         let active = self.surface == Surface::Launcher;
         let mode = self.launcher.mode;
+        if mode == Mode::Wallpaper && self.last_mode != Some(Mode::Wallpaper) {
+            self.wallpaper_pending = None;
+            self.wallpaper_previewed = self
+                .launcher
+                .wallpapers
+                .iter()
+                .find(|entry| entry.current)
+                .map(|entry| entry.path.to_string_lossy().into_owned());
+        }
         let leading = match mode {
             Mode::Normal => ("\u{f002}", false),
             Mode::Menu => ("\u{f105}", true),
@@ -2944,7 +3086,6 @@ impl Shell {
             0.0
         };
         let list = Rect::new(x + INSET, list_y, w - 2.0 * INSET, list_h);
-        let emoji_cols = self.emoji_columns();
         let sig = format!(
             "{:?}#{:x}",
             mode,
@@ -2959,7 +3100,7 @@ impl Shell {
             && self.last_row_sig != sig
             && (!self.last_rows.is_empty() || !self.last_emoji.is_empty())
             && list_h > 0.0;
-        let scroll_step = ITEM_HEIGHT + ITEM_SPACING;
+        let scroll_step = self.launcher_scroll_step();
         if self.surface == Surface::Launcher && shown && self.launcher.show_list() {
             let target_scroll = self.launcher.scroll * scroll_step;
             if content_changed || self.last_mode.is_none() {
@@ -2973,9 +3114,11 @@ impl Shell {
         let scroll = self.anims.launcher_scroll.value(now) / scroll_step;
         let mut rows = Vec::new();
         let mut emoji_grid = Vec::new();
+        let mut thumb_requests = Vec::new();
         if shown && self.launcher.show_list() {
             let results = &self.launcher.results;
             if mode == Mode::Emoji {
+                let emoji_cols = self.emoji_columns();
                 let grid_w = emoji_cols as f32 * EMOJI_CELL
                     + (emoji_cols.saturating_sub(1)) as f32 * EMOJI_GAP;
                 let grid_x = list.x + (list.w - grid_w) / 2.0;
@@ -3003,7 +3146,50 @@ impl Shell {
                     let local = emoji_grid.len();
                     emoji_grid.push(EmojiCellLayout {
                         rect,
+                        key: entry.glyph.clone(),
                         emoji: entry.glyph.clone(),
+                        image: None,
+                        selected: self.launcher.selected == i,
+                        alpha: stagger_alpha(reveal, local, 0.02),
+                        slide_y: 0.0,
+                    });
+                }
+            } else if mode == Mode::Wallpaper {
+                let (cols, cell_w, cell_h) = self.wallpaper_grid();
+                let grid_w = cols as f32 * cell_w
+                    + (cols.saturating_sub(1)) as f32 * WALLPAPER_GAP;
+                let grid_x = list.x + (list.w - grid_w) / 2.0;
+                let row_step = cell_h + WALLPAPER_GAP;
+                for (i, entry) in results.iter().enumerate() {
+                    let row = (i / cols) as f32 - scroll;
+                    let col = (i % cols) as f32;
+                    let cy = list_y + row * row_step;
+                    if cy + cell_h < list_y - 1.0 || cy > list_y + list_h + 1.0 {
+                        continue;
+                    }
+                    let rect = Rect::new(
+                        grid_x + col * (cell_w + WALLPAPER_GAP),
+                        cy,
+                        cell_w,
+                        cell_h,
+                    );
+                    let visible =
+                        rect.y >= list_y - 1.0 && rect.bottom() <= list_y + list_h + 1.0;
+                    if active && visible {
+                        layout.hits.push(Hit {
+                            rect,
+                            action: Action::LauncherRow(i),
+                        });
+                    }
+                    if visible {
+                        thumb_requests.push(entry.value.clone());
+                    }
+                    let local = emoji_grid.len();
+                    emoji_grid.push(EmojiCellLayout {
+                        rect,
+                        key: entry.value.clone(),
+                        emoji: String::new(),
+                        image: Some(entry.value.clone()),
                         selected: self.launcher.selected == i,
                         alpha: stagger_alpha(reveal, local, 0.02),
                         slide_y: 0.0,
@@ -3098,6 +3284,9 @@ impl Shell {
                 }
             }
         }
+        for path in thumb_requests {
+            self.request_wallpaper_thumb(&path);
+        }
         // View switches slide the whole content block linearly (outgoing
         // upward, incoming from below) with no opacity fade. Filter changes
         // keep the same list in place and slide surviving rows/cells from
@@ -3187,7 +3376,7 @@ impl Shell {
                 .map(|cell| {
                     self.outgoing_emoji
                         .iter()
-                        .find(|o| o.emoji == cell.emoji)
+                        .find(|o| o.key == cell.key)
                         .map(|o| o.rect.y + o.slide_y - cell.rect.y)
                 })
                 .collect();
@@ -3250,7 +3439,11 @@ impl Shell {
             None
         };
         let mut highlight = None;
-        let highlight_radius = if mode == Mode::Emoji { 12.0 } else { 14.0 };
+        let highlight_radius = match mode {
+            Mode::Emoji => 12.0,
+            Mode::Wallpaper => WALLPAPER_RADIUS,
+            _ => 14.0,
+        };
         if let Some(target) = selected_rect {
             if self.launcher_highlight_target != Some(target) {
                 let vals = [target.x, target.y, target.w, target.h];
@@ -3291,13 +3484,10 @@ impl Shell {
         }
         let scroll_thumb = if active && self.launcher.show_list() {
             let shown = self.launcher_rows();
-            let (total_units, max_scroll) = if mode == Mode::Emoji {
+            let (total_units, max_scroll) = if let Some(cols) = self.launcher_grid_columns() {
                 let count = self.launcher.result_count();
-                let rows = (count + emoji_cols - 1) / emoji_cols;
+                let rows = (count + cols - 1) / cols;
                 (rows, rows.saturating_sub(shown) as f32)
-            } else if mode == Mode::Menu {
-                let count = self.launcher.result_count();
-                (count, count.saturating_sub(shown) as f32)
             } else {
                 let count = self.launcher.result_count();
                 (count, count.saturating_sub(shown) as f32)
@@ -3533,6 +3723,17 @@ impl Shell {
         let layout = self.layout(now);
         let action = layout.hit(x, y);
         self.hover_action = action;
+        if self.surface == Surface::Launcher
+            && self.launcher.mode == Mode::Wallpaper
+        {
+            if let Some(Action::LauncherRow(i)) = action {
+                if self.launcher.selected != i && i < self.launcher.result_count() {
+                    self.launcher.pending_action = None;
+                    self.launcher.selected = i;
+                    self.schedule_wallpaper_preview(now);
+                }
+            }
+        }
         match self.drag {
             Drag::Volume => {
                 if let Some(vol) = &layout.volume {
@@ -3780,8 +3981,7 @@ impl Shell {
             }
             Some(Action::LauncherRow(_)) | Some(Action::LauncherInput) => {
                 let rows = if delta > 0.0 { -1.0 } else { 1.0 };
-                if self.launcher.mode == Mode::Emoji {
-                    let cols = self.emoji_columns();
+                if let Some(cols) = self.launcher_grid_columns() {
                     let visible = self.launcher_rows();
                     self.launcher.scroll_grid_rows(rows, cols, visible);
                 } else {
@@ -3880,7 +4080,7 @@ impl Shell {
         let ctrl = self.modifiers.ctrl;
         let shift = self.modifiers.shift;
         let alt = self.modifiers.alt || self.modifiers.logo;
-        let emoji_mode = self.launcher.mode == Mode::Emoji;
+        let grid_mode = matches!(self.launcher.mode, Mode::Emoji | Mode::Wallpaper);
         let clipboard_mode = self.launcher.mode == Mode::Clipboard;
         match keysym {
             Keysym::Delete if shift && clipboard_mode => {
@@ -3905,14 +4105,14 @@ impl Shell {
             Keysym::Right if ctrl => self.launcher.move_word(1, shift),
             // In the emoji picker plain arrow keys navigate the grid; Ctrl+
             // arrows still move the text cursor through the search query.
-            Keysym::Left if emoji_mode => self.emoji_move(-1, 0, now),
-            Keysym::Right if emoji_mode => self.emoji_move(1, 0, now),
+            Keysym::Left if grid_mode => self.emoji_move(-1, 0, now),
+            Keysym::Right if grid_mode => self.emoji_move(1, 0, now),
             Keysym::Left => self.launcher.move_cursor(-1, shift),
             Keysym::Right => self.launcher.move_cursor(1, shift),
             Keysym::Home => self.launcher.move_home(shift),
             Keysym::End => self.launcher.move_end(shift),
-            Keysym::Up if emoji_mode => self.emoji_move(0, -1, now),
-            Keysym::Down if emoji_mode => self.emoji_move(0, 1, now),
+            Keysym::Up if grid_mode => self.emoji_move(0, -1, now),
+            Keysym::Down if grid_mode => self.emoji_move(0, 1, now),
             Keysym::Up if !self.launcher_scroll_busy(now) => {
                 self.launcher.move_selection(-1, self.launcher_visible_rows())
             }
@@ -3958,24 +4158,43 @@ impl Shell {
     }
 
     fn emoji_move(&mut self, dx: i32, dy: i32, now: Instant) {
+        let Some(cols) = self.launcher_grid_columns() else {
+            return;
+        };
         if dy != 0 && self.launcher_scroll_busy(now) {
             return;
         }
-        let cols = self.emoji_columns();
         let visible = self.launcher_rows();
+        let before = self.launcher.selected;
         self.launcher.move_grid(dx, dy, cols, visible);
+        if self.launcher.mode == Mode::Wallpaper && self.launcher.selected != before {
+            self.schedule_wallpaper_preview(now);
+        }
     }
 
     /// True while the launcher's scroll spring is still catching up with the
     /// target row. Repeated arrow navigation waits for the current row to
     /// finish settling instead of stacking up a backlog of unseen rows.
     fn launcher_scroll_busy(&self, now: Instant) -> bool {
-        let step = ITEM_HEIGHT + ITEM_SPACING;
+        let step = self.launcher_scroll_step();
         let animated = self.anims.launcher_scroll.value(now) / step;
         (self.launcher.scroll - animated).abs() > 0.02
     }
 
     fn launcher_activate(&mut self, now: Instant) {
+        if self.launcher.mode == Mode::Wallpaper {
+            let entry = self.launcher.selected_entry().cloned();
+            self.wallpaper_pending = None;
+            if let Some(entry) = entry {
+                if self.wallpaper_previewed.as_deref() != Some(entry.value.as_str()) {
+                    self.wallpaper_previewed = Some(entry.value.clone());
+                    crate::wallpaper::apply(std::path::Path::new(&entry.value));
+                }
+            }
+            self.close_surface(now);
+            self.dirty = true;
+            return;
+        }
         if self.launcher.mode == Mode::Calc {
             self.launcher.activate_selected(&self.cfg);
             self.close_surface(now);

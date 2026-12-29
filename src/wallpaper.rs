@@ -1,9 +1,22 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::images::DecodedImage;
+
 const EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff"];
+pub const THUMB_TARGET: u32 = 384;
+
+static APPLY_TX: OnceLock<Sender<PathBuf>> = OnceLock::new();
+static THUMB_TX: OnceLock<Sender<ThumbRequest>> = OnceLock::new();
+
+struct ThumbRequest {
+    path: PathBuf,
+    tx: calloop::channel::Sender<crate::AppEvent>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WallpaperEntry {
@@ -104,9 +117,101 @@ fn scan_dir(dir: &Path, current: Option<&Path>) -> Vec<WallpaperEntry> {
     entries
 }
 
+/// Decode a wallpaper off the UI thread into a small preview. Wallpaper
+/// sources can be much larger than the shell's generic image limits (4K/6K),
+/// so they get their own bounded decode budget and are immediately resized.
+pub fn decode_thumbnail(path: &Path, target: u32) -> Option<DecodedImage> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > crate::images::MAX_IMAGE_FILE_BYTES {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    let mut reader = image::ImageReader::open(path).ok()?;
+    reader.limits(limits);
+    let img = reader.with_guessed_format().ok()?.decode().ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = (rgba.width(), rgba.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let target = target.clamp(1, 1024);
+    let scale = (target as f32 / w.max(h) as f32).min(1.0);
+    if scale < 0.999 {
+        let nw = ((w as f32 * scale).round() as u32).max(1);
+        let nh = ((h as f32 * scale).round() as u32).max(1);
+        let resized = image::imageops::resize(&rgba, nw, nh, image::imageops::FilterType::Triangle);
+        drop(rgba);
+        return Some(DecodedImage {
+            width: nw,
+            height: nh,
+            data: resized.into_raw(),
+        });
+    }
+    Some(DecodedImage {
+        width: w,
+        height: h,
+        data: rgba.into_raw(),
+    })
+}
+
+/// Queue an off-thread thumbnail decode for a wallpaper path. Requests are
+/// processed sequentially by one worker so a folder of 4K/6K images cannot
+/// multiply decode memory spikes.
+pub fn request_thumbnail(path: &Path, tx: calloop::channel::Sender<crate::AppEvent>) {
+    let queue = THUMB_TX.get_or_init(|| {
+        let (queue, rx) = mpsc::channel::<ThumbRequest>();
+        let spawned = std::thread::Builder::new()
+            .name("wallpaper-thumb".into())
+            .spawn(move || {
+                while let Ok(req) = rx.recv() {
+                    if let Some(image) = decode_thumbnail(&req.path, THUMB_TARGET) {
+                        let _ = req.tx.send(crate::AppEvent::WallpaperThumb {
+                            path: req.path.to_string_lossy().into_owned(),
+                            image: Arc::new(image),
+                        });
+                    }
+                    unsafe { libc::malloc_trim(0); }
+                }
+            });
+        if spawned.is_err() {
+            let (queue, _rx) = mpsc::channel::<ThumbRequest>();
+            return queue;
+        }
+        queue
+    });
+    let _ = queue.send(ThumbRequest {
+        path: path.to_path_buf(),
+        tx,
+    });
+}
+
+/// Queue a wallpaper application. A single worker coalesces rapid hover
+/// updates so only the newest pending selection is applied next.
 pub fn apply(path: &Path) {
-    let path = path.to_path_buf();
-    std::thread::spawn(move || apply_blocking(&path));
+    let tx = APPLY_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<PathBuf>();
+        let spawned = std::thread::Builder::new()
+            .name("wallpaper-apply".into())
+            .spawn(move || {
+                while let Ok(mut path) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        path = newer;
+                    }
+                    apply_blocking(&path);
+                    unsafe { libc::malloc_trim(0); }
+                }
+            });
+        if spawned.is_err() {
+            // Keep a sender whose receiver is gone; sends simply fail.
+            let (tx, _rx) = mpsc::channel::<PathBuf>();
+            return tx;
+        }
+        tx
+    });
+    let _ = tx.send(path.to_path_buf());
 }
 
 fn apply_blocking(path: &Path) {

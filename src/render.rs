@@ -2,10 +2,11 @@ use tiny_skia::{Pixmap, PixmapMut};
 
 use crate::images;
 use crate::state::{
-    Action, CardLayout, Layout, Rect, RowLayout, Shell, BOTTOM_INSET, CARD_PAD, CARD_RADIUS,
-    CLOCK_PX, CLOSE_ZONE, DATE_PX, EMPTY_HINT_HEIGHT, GAP, INSET, MEDIA_ARTIST_PX,
+    Action, CardLayout, EmojiCellLayout, Layout, Rect, RowLayout, Shell, BOTTOM_INSET, CARD_PAD,
+    CARD_RADIUS, CLOCK_PX, CLOSE_ZONE, DATE_PX, EMPTY_HINT_HEIGHT, GAP, INSET, MEDIA_ARTIST_PX,
     MEDIA_TIME_PX, MEDIA_TITLE_PX, NOTIF_BODY_PX, NOTIF_ICON, NOTIF_META_PX, NOTIF_TITLE_PX,
     OSD_PX, RADIUS, SEARCH_FIELD_HEIGHT, SEARCH_TEXT_PX, TRAY_ICON, VOLUME_HEIGHT,
+    WALLPAPER_RADIUS,
 };
 use crate::text::FontSet;
 use crate::theme::{Rgba, Theme};
@@ -1150,6 +1151,43 @@ impl<'a> Painter<'a> {
         }
     }
 
+    fn draw_launcher_cell(&mut self, cell: &EmojiCellLayout, a: f32) {
+        let mut rect = cell.rect;
+        rect.y += cell.slide_y;
+        let theme = self.theme;
+        if let Some(path) = &cell.image {
+            if let Some(img) =
+                self.images
+                    .cached_image(path, crate::wallpaper::THUMB_TARGET)
+            {
+                let r = self.local(rect);
+                images::draw_image_cover(
+                    &mut self.pix,
+                    &img,
+                    (r.x, r.y, r.w, r.h),
+                    WALLPAPER_RADIUS,
+                    a,
+                    self.clip,
+                );
+            } else {
+                self.fill_rect(
+                    rect,
+                    WALLPAPER_RADIUS,
+                    theme.surface_container_highest.scale_alpha(a),
+                );
+            }
+            return;
+        }
+        let cx = rect.x + rect.w / 2.0;
+        let cy = rect.y + rect.h / 2.0;
+        let color = if cell.selected {
+            theme.primary
+        } else {
+            theme.on_surface
+        };
+        self.text_emoji_center(&cell.emoji, cx, cy, 28.0, color, a);
+    }
+
     fn draw_launcher(&mut self, layout: &Layout) {
         let Some(launcher) = &layout.launcher else {
             return;
@@ -1170,6 +1208,11 @@ impl<'a> Painter<'a> {
             let saved = self.clip;
             if let Some(list_clip) = self.clip_to(launcher.list_rect) {
                 self.set_clip(Some(list_clip));
+                let wallpaper_selected = launcher
+                    .emoji_grid
+                    .iter()
+                    .any(|cell| cell.selected && cell.image.is_some());
+                let mut highlight_rect = None;
                 if let Some(mut highlight) = launcher.highlight {
                     let slide_y = launcher
                         .rows
@@ -1196,11 +1239,15 @@ impl<'a> Painter<'a> {
                         list.x,
                         (list.x + list.w - highlight.w).max(list.x),
                     );
-                    self.fill_rect(
-                        highlight,
-                        launcher.highlight_radius,
-                        theme.secondary_container.scale_alpha(reveal),
-                    );
+                    if !wallpaper_selected {
+                        self.fill_rect(
+                            highlight,
+                            launcher.highlight_radius,
+                            theme.secondary_container.scale_alpha(reveal),
+                        );
+                    } else {
+                        highlight_rect = Some(highlight);
+                    }
                 }
                 for row in &launcher.outgoing_rows {
                     if row.alpha > 0.001 {
@@ -1214,35 +1261,32 @@ impl<'a> Painter<'a> {
                 }
                 for cell in &launcher.outgoing_emoji {
                     let a = cell.alpha.clamp(0.0, 1.0);
-                    if a <= 0.001 {
-                        continue;
+                    if a > 0.001 {
+                        self.draw_launcher_cell(cell, a);
                     }
-                    let mut rect = cell.rect;
-                    rect.y += cell.slide_y;
-                    let cx = rect.x + rect.w / 2.0;
-                    let cy = rect.y + rect.h / 2.0;
-                    let color = if cell.selected {
-                        theme.primary
-                    } else {
-                        theme.on_surface
-                    };
-                    self.text_emoji_center(&cell.emoji, cx, cy, 28.0, color, a);
                 }
                 for cell in &launcher.emoji_grid {
                     let a = cell.alpha.clamp(0.0, 1.0);
-                    if a <= 0.001 {
-                        continue;
+                    if a > 0.001 {
+                        self.draw_launcher_cell(cell, a);
                     }
-                    let mut rect = cell.rect;
-                    rect.y += cell.slide_y;
-                    let cx = rect.x + rect.w / 2.0;
-                    let cy = rect.y + rect.h / 2.0;
-                    let color = if cell.selected {
-                        theme.primary
-                    } else {
-                        theme.on_surface
-                    };
-                    self.text_emoji_center(&cell.emoji, cx, cy, 28.0, color, a);
+                }
+                if let Some(highlight) = highlight_rect {
+                    let r = self.local(highlight);
+                    let inset = 1.0;
+                    let w = (r.w - 2.0 * inset).max(0.0);
+                    let h = (r.h - 2.0 * inset).max(0.0);
+                    images::stroke_rounded_clipped(
+                        &mut self.pix,
+                        r.x + inset,
+                        r.y + inset,
+                        w,
+                        h,
+                        (WALLPAPER_RADIUS - inset).max(0.0),
+                        3.0,
+                        theme.primary.scale_alpha(reveal),
+                        self.clip,
+                    );
                 }
                 if let Some(thumb) = launcher.scroll_thumb {
                     self.fill_rect(

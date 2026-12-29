@@ -36,6 +36,10 @@ pub enum AppEvent {
     Ipc(String),
     Paste(String),
     Clipboard(Vec<u8>),
+    WallpaperThumb {
+        path: String,
+        image: Arc<images::DecodedImage>,
+    },
     Tick,
 }
 

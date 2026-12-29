@@ -259,6 +259,27 @@ impl ImageStore {
         result
     }
 
+    /// Only return an already cached image; never decode on the UI thread.
+    pub fn cached_image(&self, name: &str, target: u32) -> Option<Arc<DecodedImage>> {
+        self.cache
+            .get(&(name.to_string(), target.max(1)))
+            .and_then(|entry| entry.clone())
+    }
+
+    pub fn has_cached(&self, name: &str, target: u32) -> bool {
+        self.cached_image(name, target).is_some()
+    }
+
+    /// Store an image decoded off the UI thread (wallpaper thumbnails) under
+    /// the same key `image()` uses, so later lookups are cache hits.
+    pub fn insert_thumbnail(&mut self, name: &str, target: u32, image: Arc<DecodedImage>) {
+        if self.cache.len() >= MAX_CACHE_ENTRIES {
+            self.cache.clear();
+        }
+        self.cache
+            .insert((name.to_string(), target.max(1)), Some(image));
+    }
+
     pub fn image(&mut self, name: &str, target: u32) -> Option<Arc<DecodedImage>> {
         if name.is_empty() {
             return None;
@@ -550,13 +571,12 @@ fn load_svg(path: &Path, target: u32) -> Option<DecodedImage> {
     })
 }
 
-pub fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+fn push_rounded_contour(pb: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32, r: f32) {
     let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
     // Circular corners need cubic Beziers with the magic kappa constant. A
     // quadratic corner (control point in the square's corner) is noticeably
     // squarer, which makes 8px dots look like rounded boxes.
     let k = r * 0.552_284_8;
-    let mut pb = PathBuilder::new();
     pb.move_to(x + r, y);
     pb.line_to(x + w - r, y);
     if r > 0.0 {
@@ -575,7 +595,58 @@ pub fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_
         pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
     }
     pb.close();
+}
+
+pub fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    let mut pb = PathBuilder::new();
+    push_rounded_contour(&mut pb, x, y, w, h, r);
     pb.finish()
+}
+
+/// Draw an inset rounded-rectangle outline (a ring) clipped to `clip`.
+#[allow(clippy::too_many_arguments)]
+pub fn stroke_rounded_clipped(
+    pixmap: &mut PixmapMut,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    thickness: f32,
+    color: Rgba,
+    clip: Clip,
+) {
+    if !x.is_finite()
+        || !y.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || !r.is_finite()
+        || !thickness.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+        || r < 0.0
+        || thickness <= 0.0
+        || color.a == 0
+    {
+        return;
+    }
+    let t = thickness.min(w / 2.0).min(h / 2.0);
+    if t <= 0.0 {
+        return;
+    }
+    let mut pb = PathBuilder::new();
+    push_rounded_contour(&mut pb, x, y, w, h, r);
+    push_rounded_contour(
+        &mut pb,
+        x + t,
+        y + t,
+        w - 2.0 * t,
+        h - 2.0 * t,
+        (r - t).max(0.0),
+    );
+    if let Some(path) = pb.finish() {
+        fill_path_clipped(pixmap, &path, FillRule::EvenOdd, color, clip);
+    }
 }
 
 pub fn fill_rounded(pixmap: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, color: Rgba) {

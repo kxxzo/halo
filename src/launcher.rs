@@ -562,6 +562,9 @@ impl Launcher {
                     self.query = rest;
                     self.cursor = self.query.len();
                     self.anchor = None;
+                    if self.mode == Mode::Wallpaper {
+                        self.load_wallpapers();
+                    }
                 }
             }
         }
@@ -585,17 +588,26 @@ impl Launcher {
         self.refresh();
     }
 
+    fn load_wallpapers(&mut self) {
+        self.wallpapers = crate::wallpaper::scan();
+        self.selected = self
+            .wallpapers
+            .iter()
+            .position(|entry| entry.current)
+            .unwrap_or(0);
+    }
+
     pub fn enter_mode(&mut self, mode: Mode) {
         self.mode = mode;
-        if mode == Mode::Wallpaper {
-            self.wallpapers = crate::wallpaper::scan();
-        }
         self.anchor = None;
         self.pending_action = None;
         self.query.clear();
         self.cursor = 0;
         self.selected = 0;
         self.scroll = 0.0;
+        if mode == Mode::Wallpaper {
+            self.load_wallpapers();
+        }
         self.refresh();
     }
 
