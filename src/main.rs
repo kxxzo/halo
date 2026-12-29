@@ -97,8 +97,30 @@ pub fn start_theme_watch(tx: calloop::channel::Sender<AppEvent>) {
                         .iter()
                         .any(|path| path.file_name().and_then(|n| n.to_str()) == Some("colors.json"));
                 if hit {
-                    // Coalesce bursts of write events.
-                    std::thread::sleep(Duration::from_millis(60));
+                    // iris writes colors.json first and the generated Qt palette
+                    // shortly after. Wait only until the Qt file catches up
+                    // instead of sleeping a fixed debounce interval on every
+                    // theme change.
+                    let json = dir.join("colors.json");
+                    let qml = dir.join("colors-quickshell.qml");
+                    let json_modified = std::fs::metadata(&json)
+                        .and_then(|m| m.modified())
+                        .ok();
+                    let started = std::time::Instant::now();
+                    while started.elapsed() < Duration::from_millis(40) {
+                        let qml_modified = std::fs::metadata(&qml)
+                            .and_then(|m| m.modified())
+                            .ok();
+                        let ready = match (json_modified, qml_modified) {
+                            (Some(j), Some(q)) => q >= j,
+                            (Some(_), None) => false,
+                            (None, _) => true,
+                        };
+                        if ready {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     while nrx.try_recv().is_ok() {}
                     if tx.send(AppEvent::Theme).is_err() {
                         break;

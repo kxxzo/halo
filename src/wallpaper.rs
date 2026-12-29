@@ -225,6 +225,20 @@ fn apply_blocking(path: &Path) {
     }
     let _ = std::fs::write(&current, format!("{}\n", path.display()));
 
+    // Start the palette extraction immediately so the shell and other
+    // consumers receive the new theme while the wallpaper is still animating.
+    let mut iris_child = Command::new("iris")
+        .arg("--image")
+        .arg(&path)
+        .arg("--glass")
+        .arg("--dark")
+        .arg("1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok();
+
     let outputs = wait_for_awww();
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -236,7 +250,7 @@ fn apply_blocking(path: &Path) {
         "img".into(),
         path.as_os_str().to_os_string(),
         "--transition-duration".into(),
-        "1".into(),
+        "0.25".into(),
         "--transition-fps".into(),
         "165".into(),
         "--transition-bezier".into(),
@@ -258,16 +272,9 @@ fn apply_blocking(path: &Path) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    let _ = Command::new("iris")
-        .arg("--image")
-        .arg(&path)
-        .arg("--glass")
-        .arg("--dark")
-        .arg("1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    if let Some(child) = iris_child.as_mut() {
+        let _ = child.wait();
+    }
 }
 
 fn active_outputs() -> Vec<String> {
@@ -307,7 +314,7 @@ fn wait_for_awww() -> String {
             Ok(out) if out.status.success() => {
                 outputs = active_outputs();
                 if outputs.is_empty() {
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(Duration::from_millis(25));
                     continue;
                 }
                 let current = String::from_utf8_lossy(&out.stdout);
@@ -329,7 +336,7 @@ fn wait_for_awww() -> String {
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(25));
     }
     outputs.join(",")
 }

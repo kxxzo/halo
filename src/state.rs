@@ -1443,7 +1443,7 @@ impl Shell {
         {
             return;
         }
-        self.wallpaper_pending = Some((key, now + Duration::from_millis(90)));
+        self.wallpaper_pending = Some((key, now + Duration::from_millis(40)));
     }
 
     fn launcher_grid_columns(&self) -> Option<usize> {
