@@ -19,6 +19,7 @@ use crate::text::FontSet;
 use crate::theme::{self, Theme};
 use crate::tray::{self, TrayEvent, TrayItem, TrayMenuEntry};
 use crate::volume::{self, VolumeState};
+use crate::wallpaper::WallpaperEntry;
 use crate::AppEvent;
 
 pub const INSET: f32 = 14.0;
@@ -186,6 +187,7 @@ pub enum Surface {
     Notifications,
     Launcher,
     Media,
+    Wallpaper,
     Tray,
 }
 
@@ -205,6 +207,8 @@ pub enum Action {
     MediaNext,
     MediaSeek,
     MediaClose,
+    WallpaperCard(usize),
+    WallpaperClose,
     LauncherRow(usize),
     LauncherDelete(usize),
     LauncherInput,
@@ -511,6 +515,14 @@ fn cyclic_offset(item: f32, center: f32, count: f32) -> f32 {
     d
 }
 
+/// Step an index forward/backward with wraparound for non-empty lists.
+fn wrapped_index(index: usize, delta: i32, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    (index as i64 + delta as i64).rem_euclid(count as i64) as usize
+}
+
 /// Alpha for item index in a fading list. The first row follows the reveal
 /// directly; later rows arrive a little behind it, and every row reaches 1.0
 /// when the reveal reaches 1.0.
@@ -547,6 +559,7 @@ pub struct Anims {
     /// Animated launcher scroll position in pixels; follows the integer row
     /// target so keyboard/wheel scrolling moves the content smoothly.
     pub launcher_scroll: Spring,
+    pub wallpaper_reveal: Spring,
     pub wallpaper_slide: Spring,
     pub tray_reveal: Spring,
     pub hero: Spring,
@@ -576,6 +589,7 @@ impl Anims {
             media_controls: Spring::opacity(0.0),
             launcher_reveal: Spring::opacity(0.0),
             launcher_scroll: Spring::new(SCROLL_SPRING, 0.0),
+            wallpaper_reveal: Spring::opacity(0.0),
             wallpaper_slide: Spring::new(CAROUSEL_SPRING, 0.0),
             tray_reveal: Spring::opacity(0.0),
             hero: Spring::new(MEDIA_MORPH_SPRING, 0.0),
@@ -610,6 +624,7 @@ impl Anims {
         self.media_controls.step(now);
         self.launcher_reveal.step(now);
         self.launcher_scroll.step(now);
+        self.wallpaper_reveal.step(now);
         self.wallpaper_slide.step(now);
         self.tray_reveal.step(now);
         self.hero.step(now);
@@ -636,6 +651,7 @@ impl Anims {
             || self.media_controls.active(now)
             || self.launcher_reveal.active(now)
             || self.launcher_scroll.active(now)
+            || self.wallpaper_reveal.active(now)
             || self.wallpaper_slide.active(now)
             || self.tray_reveal.active(now)
             || self.hero.active(now)
@@ -748,12 +764,26 @@ pub struct EmojiCellLayout {
     /// Stable identity used to slide surviving cells on filter reflow.
     pub key: String,
     pub emoji: String,
-    /// Wallpaper preview path; when set the cell paints a picture instead.
-    pub image: Option<String>,
     pub selected: bool,
     pub alpha: f32,
     /// Vertical offset while the content slides between views or reflows.
     pub slide_y: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct WallpaperCardLayout {
+    pub rect: Rect,
+    pub path: String,
+    pub alpha: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct WallpaperLayout {
+    pub viewport: Rect,
+    pub cards: Vec<WallpaperCardLayout>,
+    /// Focus ring around the centered card.
+    pub highlight: Rect,
+    pub empty: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -846,6 +876,9 @@ pub struct Layout {
     pub media: Option<MediaLayout>,
     pub media_reveal: f32,
     pub media_close: Option<(Rect, bool)>,
+    pub wallpaper: Option<WallpaperLayout>,
+    pub wallpaper_reveal: f32,
+    pub wallpaper_close: Option<(Rect, bool)>,
     pub hero: Option<(Rect, f32, f32)>,
     pub hero_art: String,
     pub hero_image: Option<Arc<DecodedImage>>,
@@ -958,7 +991,10 @@ pub struct Shell {
     /// arrow-key selection changes glide between rows/grid cells.
     launcher_highlight: [Spring; 4],
     launcher_highlight_target: Option<Rect>,
-    /// Debounced live wallpaper preview while hovering the wallpaper grid.
+    /// Wallpapers shown by the standalone wallpaper surface.
+    wallpapers: Vec<WallpaperEntry>,
+    wallpaper_selected: usize,
+    /// Debounced live wallpaper preview while hovering the wallpaper carousel.
     wallpaper_pending: Option<(PathBuf, Instant)>,
     /// Path last applied through the wallpaper carousel, so Enter/hover
     /// don't re-apply the same image needlessly.
@@ -1134,6 +1170,8 @@ impl Shell {
             row_transition_at: None,
             launcher_highlight: [Spring::selection(0.0); 4],
             launcher_highlight_target: None,
+            wallpapers: Vec::new(),
+            wallpaper_selected: 0,
             wallpaper_pending: None,
             wallpaper_previewed: None,
             wallpaper_requested: HashSet::new(),
@@ -1232,7 +1270,7 @@ impl Shell {
     }
 
     pub fn show_thumb(&self) -> bool {
-        self.media().active && !self.media_shown()
+        self.media().active && !self.media_shown() && self.surface != Surface::Wallpaper
     }
 
     pub fn hero_shown(&self) -> bool {
@@ -1344,13 +1382,24 @@ impl Shell {
         ((width + EMOJI_GAP) / EMOJI_STEP).floor().max(1.0) as usize
     }
 
+    /// Standalone wallpaper surface width: as wide as the launcher, never
+    /// narrower than the shared compact tier.
+    fn wallpaper_width(&self) -> f32 {
+        (self.cfg.launcher.width as f32).max(self.compact_width())
+    }
+
     /// Wallpaper carousel geometry: `(card_width, card_height, gap)`.
     /// The centered card is large and its neighbours peek in from both sides.
     fn wallpaper_carousel(&self) -> (f32, f32, f32) {
-        let width = (self.cfg.launcher.width as f32 - 2.0 * INSET).max(1.0);
+        let width = (self.wallpaper_width() - 2.0 * INSET).max(1.0);
         let card_w = (width * WALLPAPER_CENTER_RATIO).max(1.0);
         let card_h = (card_w * 9.0 / 16.0).round().max(1.0);
         (card_w, card_h, WALLPAPER_GAP)
+    }
+
+    fn wallpaper_height(&self) -> f32 {
+        let (_, card_h, _) = self.wallpaper_carousel();
+        self.bar_height() + card_h + BOTTOM_INSET
     }
 
     fn request_wallpaper_thumb(&mut self, path: &str) {
@@ -1367,13 +1416,14 @@ impl Shell {
     }
 
     fn schedule_wallpaper_preview(&mut self, now: Instant) {
-        if self.launcher.mode != Mode::Wallpaper {
+        if self.surface != Surface::Wallpaper {
             return;
         }
-        let Some(path) = self.launcher.selected_entry().map(|e| e.value.clone()) else {
+        let Some(entry) = self.wallpapers.get(self.wallpaper_selected) else {
             self.wallpaper_pending = None;
             return;
         };
+        let path = entry.path.to_string_lossy().into_owned();
         if self.wallpaper_previewed.as_deref() == Some(path.as_str()) {
             self.wallpaper_pending = None;
             return;
@@ -1397,10 +1447,7 @@ impl Shell {
     }
 
     fn launcher_scroll_step(&self) -> f32 {
-        match self.launcher.mode {
-            Mode::Wallpaper => self.wallpaper_carousel().1 + WALLPAPER_GAP,
-            _ => ITEM_HEIGHT + ITEM_SPACING,
-        }
+        ITEM_HEIGHT + ITEM_SPACING
     }
 
     fn launcher_rows(&self) -> usize {
@@ -1414,18 +1461,13 @@ impl Shell {
                 let rows = (count + cols - 1) / cols;
                 rows.clamp(1, visible)
             }
-            Mode::Wallpaper => 1,
             _ => self.launcher.result_count().clamp(1, visible),
         }
     }
 
     fn launcher_list_height(&self) -> f32 {
         let rows = self.launcher_rows() as f32;
-        if self.launcher.mode == Mode::Wallpaper {
-            self.wallpaper_carousel().1
-        } else {
-            rows * ITEM_HEIGHT + (rows - 1.0).max(0.0) * ITEM_SPACING
-        }
+        rows * ITEM_HEIGHT + (rows - 1.0).max(0.0) * ITEM_SPACING
     }
 
     fn launcher_height(&self) -> f32 {
@@ -1533,6 +1575,7 @@ impl Shell {
         match self.surface {
             Surface::Launcher => self.cfg.launcher.width as f32,
             Surface::Media => self.media_width(),
+            Surface::Wallpaper => self.wallpaper_width(),
             Surface::Notifications | Surface::Tray => self.compact_width(),
             Surface::None => {
                 if self.hovered || self.preview {
@@ -1565,6 +1608,7 @@ impl Shell {
         match self.surface {
             Surface::Launcher => self.launcher_height(),
             Surface::Media => self.media_height(),
+            Surface::Wallpaper => self.wallpaper_height(),
             Surface::Notifications => self.pinned_height(),
             Surface::Tray => {
                 let card = self.tray_menu_content_height().min(self.tray_menu_max_height());
@@ -1980,6 +2024,13 @@ impl Shell {
                     self.open_surface(Surface::Media);
                 }
             }
+            "wallpaper" | "wallpapers" | "toggleWallpaper" => {
+                if self.surface == Surface::Wallpaper {
+                    self.close_surface(now);
+                } else {
+                    self.open_surface(Surface::Wallpaper);
+                }
+            }
             "tray" => {
                 let index = parts.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
                 if self.surface == Surface::Tray {
@@ -2050,6 +2101,26 @@ impl Shell {
             let target = self.media_fraction();
             self.anims.media_progress.jump(target);
         }
+        if surface == Surface::Wallpaper {
+            self.wallpapers = crate::wallpaper::scan();
+            self.wallpaper_selected = self
+                .wallpapers
+                .iter()
+                .position(|entry| entry.current)
+                .unwrap_or(0);
+            self.wallpaper_last_selected = None;
+            self.wallpaper_last_count = 0;
+            self.wallpaper_pending = None;
+            self.wallpaper_hover_origin = None;
+            self.wallpaper_requested.clear();
+            self.wallpaper_previewed = self
+                .wallpapers
+                .get(self.wallpaper_selected)
+                .map(|entry| entry.path.to_string_lossy().into_owned());
+            self.anims
+                .wallpaper_slide
+                .jump(self.wallpaper_selected as f32);
+        }
         self.dirty = true;
     }
 
@@ -2105,7 +2176,7 @@ impl Shell {
         for spring in self.launcher_highlight.iter_mut() {
             spring.step(now);
         }
-        if self.surface != Surface::Launcher || self.launcher.mode != Mode::Wallpaper {
+        if self.surface != Surface::Wallpaper {
             self.wallpaper_pending = None;
         } else if self
             .wallpaper_pending
@@ -2313,6 +2384,11 @@ impl Shell {
             self.motion(220.0),
             now,
         );
+        self.anims.wallpaper_reveal.set(
+            if self.surface == Surface::Wallpaper { 1.0 } else { 0.0 },
+            self.motion(220.0),
+            now,
+        );
         if self.media_shown() {
             self.anims
                 .media_controls
@@ -2426,6 +2502,7 @@ impl Shell {
         self.layout_notifications(&mut layout, now);
         self.layout_volume(&mut layout, now);
         self.layout_media(&mut layout, now);
+        self.layout_wallpaper(&mut layout, now);
         self.layout_launcher(&mut layout, now);
         self.layout_tray_menu(&mut layout, now);
         self.layout_hero(&mut layout, now);
@@ -2488,9 +2565,10 @@ impl Shell {
         // tray
         let show_thumb = self.show_thumb();
         let show_media_close = self.surface == Surface::Media;
+        let show_wallpaper_close = self.surface == Surface::Wallpaper;
         let tray_has = !self.tray_items.is_empty();
         let row_w = self.tray_row_width();
-        let has_slot = show_thumb || show_media_close;
+        let has_slot = show_thumb || show_media_close || show_wallpaper_close;
         // The media thumbnail/close button gets its own slot after the tray
         // icons; neither the icons nor the slot overlap one another.
         let total_w = row_w
@@ -2523,8 +2601,8 @@ impl Shell {
         layout.tray = tray;
         layout.tray_icons = tray_icons;
 
-        if show_media_close {
-            // The media panel replaces the top-bar preview thumbnail with a
+        if show_media_close || show_wallpaper_close {
+            // Full-panel surfaces replace the top-bar preview thumbnail with a
             // close button, so it docks in the same 40 px slot.
             let rect = Rect::new(
                 bar.x + w - TRAY_INSET - TRAY_CARD,
@@ -2532,12 +2610,21 @@ impl Shell {
                 TRAY_CARD,
                 TRAY_CARD,
             );
-            layout.media_close =
-                Some((rect, self.hover_action == Some(Action::MediaClose)));
-            layout.hits.push(Hit {
-                rect,
-                action: Action::MediaClose,
-            });
+            if show_media_close {
+                layout.media_close =
+                    Some((rect, self.hover_action == Some(Action::MediaClose)));
+                layout.hits.push(Hit {
+                    rect,
+                    action: Action::MediaClose,
+                });
+            } else {
+                layout.wallpaper_close =
+                    Some((rect, self.hover_action == Some(Action::WallpaperClose)));
+                layout.hits.push(Hit {
+                    rect,
+                    action: Action::WallpaperClose,
+                });
+            }
         }
 
         let t = self.anims.hero.value(now);
@@ -2946,6 +3033,86 @@ impl Shell {
         )
     }
 
+    fn layout_wallpaper(&mut self, layout: &mut Layout, now: Instant) {
+        let reveal = self.anims.wallpaper_reveal.value(now).clamp(0.0, 1.0);
+        layout.wallpaper_reveal = reveal;
+        let shown =
+            self.surface == Surface::Wallpaper || self.closing == Some(Surface::Wallpaper);
+        if !shown {
+            return;
+        }
+        let active = self.surface == Surface::Wallpaper;
+        let (card_w, card_h, gap) = self.wallpaper_carousel();
+        let step = card_w + gap;
+        let viewport = Rect::new(
+            layout.pill.x + INSET,
+            layout.pill.y + self.bar_height(),
+            (layout.pill.w - 2.0 * INSET).max(1.0),
+            card_h,
+        );
+        let center_x = viewport.x + (viewport.w - card_w) / 2.0;
+        let count = self.wallpapers.len();
+        if count == 0 {
+            self.wallpaper_last_selected = None;
+            self.wallpaper_last_count = 0;
+        } else {
+            let selected = self.wallpaper_selected.min(count - 1);
+            if self.wallpaper_last_selected.is_none() || self.wallpaper_last_count != count {
+                self.anims.wallpaper_slide.jump(selected as f32);
+            } else if self.wallpaper_last_selected != Some(selected) {
+                let prev = self.wallpaper_last_selected.unwrap_or(selected) as f32;
+                let delta = cyclic_offset(selected as f32, prev, count as f32);
+                let target = self.anims.wallpaper_slide.target + delta;
+                self.anims
+                    .wallpaper_slide
+                    .set(target, self.motion(280.0), now);
+            }
+            self.wallpaper_last_selected = Some(selected);
+            self.wallpaper_last_count = count;
+        }
+        let slide = self.anims.wallpaper_slide.value(now);
+        let mut cards = Vec::new();
+        for i in 0..count {
+            let offset = cyclic_offset(i as f32, slide, count as f32);
+            if offset.abs() > 1.75 {
+                continue;
+            }
+            let x = center_x + offset * step;
+            let rect = Rect::new(x, viewport.y, card_w, card_h);
+            let visible_x0 = rect.x.max(viewport.x);
+            let visible_x1 = (rect.x + rect.w).min(viewport.x + viewport.w);
+            if visible_x1 <= visible_x0 + 0.5 {
+                continue;
+            }
+            if active {
+                layout.hits.push(Hit {
+                    rect: Rect::new(
+                        visible_x0,
+                        rect.y,
+                        visible_x1 - visible_x0,
+                        rect.h,
+                    ),
+                    action: Action::WallpaperCard(i),
+                });
+            }
+            let path = self.wallpapers[i].path.to_string_lossy().into_owned();
+            if active {
+                self.request_wallpaper_thumb(&path);
+            }
+            cards.push(WallpaperCardLayout {
+                rect,
+                path,
+                alpha: reveal,
+            });
+        }
+        layout.wallpaper = Some(WallpaperLayout {
+            viewport,
+            cards,
+            highlight: Rect::new(center_x, viewport.y, card_w, card_h),
+            empty: count == 0,
+        });
+    }
+
     fn layout_launcher(&mut self, layout: &mut Layout, now: Instant) {
         let shown = self.surface == Surface::Launcher || self.closing == Some(Surface::Launcher);
         if !shown {
@@ -2964,44 +3131,12 @@ impl Shell {
         let field = Self::lerp_rect(search_rect, volume_rect, layout.control_morph);
         let active = self.surface == Surface::Launcher;
         let mode = self.launcher.mode;
-        if mode == Mode::Wallpaper && self.last_mode != Some(Mode::Wallpaper) {
-            self.wallpaper_pending = None;
-            self.wallpaper_hover_origin = None;
-            self.wallpaper_previewed = self
-                .launcher
-                .wallpapers
-                .iter()
-                .find(|entry| entry.current)
-                .map(|entry| entry.path.to_string_lossy().into_owned());
-        }
-        if mode == Mode::Wallpaper {
-            let count = self.launcher.result_count();
-            if count == 0 {
-                self.wallpaper_last_selected = None;
-                self.wallpaper_last_count = 0;
-            } else {
-                let selected = self.launcher.selected.min(count - 1);
-                if self.last_mode != Some(Mode::Wallpaper) || self.wallpaper_last_count != count {
-                    self.anims.wallpaper_slide.jump(selected as f32);
-                } else if self.wallpaper_last_selected != Some(selected) {
-                    let prev = self.wallpaper_last_selected.unwrap_or(selected) as f32;
-                    let delta = cyclic_offset(selected as f32, prev, count as f32);
-                    let target = self.anims.wallpaper_slide.target + delta;
-                    self.anims
-                        .wallpaper_slide
-                        .set(target, self.motion(280.0), now);
-                }
-                self.wallpaper_last_selected = Some(selected);
-                self.wallpaper_last_count = count;
-            }
-        }
         let leading = match mode {
             Mode::Normal => ("\u{f002}", false),
             Mode::Menu => ("\u{f105}", true),
             Mode::Calc => ("\u{f1ec}", true),
             Mode::Emoji => ("\u{f118}", true),
             Mode::Clipboard => ("\u{f0c5}", true),
-            Mode::Wallpaper => ("\u{f03e}", true),
         };
         let glyph_rect = Rect::new(
             field.x + 10.0,
@@ -3140,7 +3275,6 @@ impl Shell {
         let scroll = self.anims.launcher_scroll.value(now) / scroll_step;
         let mut rows = Vec::new();
         let mut emoji_grid = Vec::new();
-        let mut thumb_requests = Vec::new();
         if shown && self.launcher.show_list() {
             let results = &self.launcher.results;
             if mode == Mode::Emoji {
@@ -3174,52 +3308,6 @@ impl Shell {
                         rect,
                         key: entry.glyph.clone(),
                         emoji: entry.glyph.clone(),
-                        image: None,
-                        selected: self.launcher.selected == i,
-                        alpha: stagger_alpha(reveal, local, 0.02),
-                        slide_y: 0.0,
-                    });
-                }
-            } else if mode == Mode::Wallpaper {
-                let (card_w, card_h, gap) = self.wallpaper_carousel();
-                let step = card_w + gap;
-                let center_x = list.x + (list.w - card_w) / 2.0;
-                let slide = self.anims.wallpaper_slide.value(now);
-                let count = results.len();
-                for (i, entry) in results.iter().enumerate() {
-                    let offset = cyclic_offset(i as f32, slide, count as f32);
-                    if offset.abs() > 1.75 {
-                        continue;
-                    }
-                    let x = center_x + offset * step;
-                    let rect = Rect::new(x, list_y, card_w, card_h);
-                    let visible_x0 = rect.x.max(list.x);
-                    let visible_x1 = (rect.x + rect.w).min(list.x + list.w);
-                    if visible_x1 <= visible_x0 + 0.5 {
-                        continue;
-                    }
-                    let visible =
-                        rect.y >= list_y - 1.0 && rect.bottom() <= list_y + list_h + 1.0;
-                    if active && visible {
-                        layout.hits.push(Hit {
-                            rect: Rect::new(
-                                visible_x0,
-                                rect.y,
-                                visible_x1 - visible_x0,
-                                rect.h,
-                            ),
-                            action: Action::LauncherRow(i),
-                        });
-                    }
-                    if visible {
-                        thumb_requests.push(entry.value.clone());
-                    }
-                    let local = emoji_grid.len();
-                    emoji_grid.push(EmojiCellLayout {
-                        rect,
-                        key: entry.value.clone(),
-                        emoji: String::new(),
-                        image: Some(entry.value.clone()),
                         selected: self.launcher.selected == i,
                         alpha: stagger_alpha(reveal, local, 0.02),
                         slide_y: 0.0,
@@ -3313,9 +3401,6 @@ impl Shell {
                     });
                 }
             }
-        }
-        for path in thumb_requests {
-            self.request_wallpaper_thumb(&path);
         }
         // View switches slide the whole content block linearly (outgoing
         // upward, incoming from below) with no opacity fade. Filter changes
@@ -3455,9 +3540,6 @@ impl Shell {
                 })
                 .or_else(|| {
                     emoji_grid.iter().find(|c| c.selected).map(|c| {
-                        if mode == Mode::Wallpaper {
-                            return c.rect;
-                        }
                         let min_y = list_y + 2.0;
                         let max_y = (list_y + list_h - 2.0 - c.rect.h).max(min_y);
                         Rect::new(
@@ -3474,13 +3556,12 @@ impl Shell {
         let mut highlight = None;
         let highlight_radius = match mode {
             Mode::Emoji => 12.0,
-            Mode::Wallpaper => WALLPAPER_RADIUS,
             _ => 14.0,
         };
         if let Some(target) = selected_rect {
             if self.launcher_highlight_target != Some(target) {
                 let vals = [target.x, target.y, target.w, target.h];
-                if self.launcher_highlight_target.is_none() || mode == Mode::Wallpaper {
+                if self.launcher_highlight_target.is_none() {
                     for (spring, value) in self.launcher_highlight.iter_mut().zip(vals) {
                         spring.jump(value);
                     }
@@ -3515,10 +3596,7 @@ impl Shell {
         } else {
             self.launcher_highlight_target = None;
         }
-        let scroll_thumb = if active
-            && self.launcher.show_list()
-            && mode != Mode::Wallpaper
-        {
+        let scroll_thumb = if active && self.launcher.show_list() {
             let shown = self.launcher_rows();
             let (total_units, max_scroll) = if let Some(cols) = self.launcher_grid_columns() {
                 let count = self.launcher.result_count();
@@ -3551,10 +3629,9 @@ impl Shell {
             None
         };
         let clipboard_empty = mode == Mode::Clipboard && self.launcher.results.is_empty();
-        let wallpaper_empty = mode == Mode::Wallpaper && self.launcher.results.is_empty();
         let empty_hint = if active
             && self.launcher.show_list()
-            && (clipboard_empty || wallpaper_empty || !self.launcher.query.is_empty())
+            && (clipboard_empty || !self.launcher.query.is_empty())
             && self.launcher.results.is_empty()
         {
             let text = if mode == Mode::Emoji {
@@ -3565,14 +3642,8 @@ impl Shell {
                 } else {
                     "No clipboard matches".to_string()
                 }
-            } else if mode == Mode::Wallpaper {
-                if self.launcher.query.trim().is_empty() {
-                    "No wallpapers in ~/Pictures/Wallpapers".to_string()
-                } else {
-                    "No wallpaper matches".to_string()
-                }
             } else if self.launcher.builtin_mode() {
-                "No match. Try calc, emoji, clipboard, wallpaper, shutdown or reboot".to_string()
+                "No match. Try calc, emoji, clipboard, shutdown or reboot".to_string()
             } else {
                 "Press Enter to search the web".to_string()
             };
@@ -3760,17 +3831,14 @@ impl Shell {
         let layout = self.layout(now);
         let action = layout.hit(x, y);
         self.hover_action = action;
-        if self.surface == Surface::Launcher
-            && self.launcher.mode == Mode::Wallpaper
-        {
-            if let Some(Action::LauncherRow(i)) = action {
-                if self.launcher.selected != i && i < self.launcher.result_count() {
+        if self.surface == Surface::Wallpaper {
+            if let Some(Action::WallpaperCard(i)) = action {
+                if self.wallpaper_selected != i && i < self.wallpapers.len() {
                     let moved = self.wallpaper_hover_origin.map_or(true, |(ox, oy)| {
                         (x - ox).hypot(y - oy) >= 18.0
                     });
                     if moved {
-                        self.launcher.pending_action = None;
-                        self.launcher.selected = i;
+                        self.wallpaper_selected = i;
                         self.wallpaper_hover_origin = Some((x, y));
                         self.schedule_wallpaper_preview(now);
                     }
@@ -3883,6 +3951,13 @@ impl Shell {
                 Some(Action::MediaPlay) => self.media_toggle(now),
                 Some(Action::MediaNext) => self.media_next(),
                 Some(Action::MediaClose) => self.close_surface(now),
+                Some(Action::WallpaperClose) => self.close_surface(now),
+                Some(Action::WallpaperCard(i)) => {
+                    if i < self.wallpapers.len() {
+                        self.wallpaper_selected = i;
+                    }
+                    self.wallpaper_activate(now);
+                }
                 Some(Action::MediaSeek) => {
                     if let Some(media) = &layout.media {
                         self.drag = Drag::Seek;
@@ -3999,6 +4074,12 @@ impl Shell {
 
     pub fn pointer_axis(&mut self, x: f32, y: f32, delta: f32, now: Instant) {
         let layout = self.layout(now);
+        if self.surface == Surface::Wallpaper {
+            let dir = if delta > 0.0 { -1 } else { 1 };
+            self.wallpaper_move(dir, now);
+            self.dirty = true;
+            return;
+        }
         match layout.hit(x, y) {
             Some(Action::Thumb) | Some(Action::MediaSeek) if self.media().active => {
                 let mv = self.media();
@@ -4023,18 +4104,13 @@ impl Shell {
                 self.volume_apply_local(next, now);
             }
             Some(Action::LauncherRow(_)) | Some(Action::LauncherInput) => {
-                let dir = if delta > 0.0 { -1 } else { 1 };
-                if self.launcher.mode == Mode::Wallpaper {
-                    self.wallpaper_move(dir, now);
+                let rows = if delta > 0.0 { -1.0 } else { 1.0 };
+                if let Some(cols) = self.launcher_grid_columns() {
+                    let visible = self.launcher_rows();
+                    self.launcher.scroll_grid_rows(rows, cols, visible);
                 } else {
-                    let rows = dir as f32;
-                    if let Some(cols) = self.launcher_grid_columns() {
-                        let visible = self.launcher_rows();
-                        self.launcher.scroll_grid_rows(rows, cols, visible);
-                    } else {
-                        let visible = self.launcher_visible_rows();
-                        self.launcher.scroll_rows(rows, visible);
-                    }
+                    let visible = self.launcher_visible_rows();
+                    self.launcher.scroll_rows(rows, visible);
                 }
             }
             _ => {
@@ -4122,6 +4198,15 @@ impl Shell {
             }
             return;
         }
+        if self.surface == Surface::Wallpaper {
+            match keysym {
+                Keysym::Left | Keysym::Up => self.wallpaper_move(-1, now),
+                Keysym::Right | Keysym::Down => self.wallpaper_move(1, now),
+                Keysym::Return | Keysym::KP_Enter => self.wallpaper_activate(now),
+                _ => {}
+            }
+            return;
+        }
         if self.surface != Surface::Launcher {
             return;
         }
@@ -4129,7 +4214,6 @@ impl Shell {
         let shift = self.modifiers.shift;
         let alt = self.modifiers.alt || self.modifiers.logo;
         let emoji_mode = self.launcher.mode == Mode::Emoji;
-        let wallpaper_mode = self.launcher.mode == Mode::Wallpaper;
         let clipboard_mode = self.launcher.mode == Mode::Clipboard;
         match keysym {
             Keysym::Delete if shift && clipboard_mode => {
@@ -4152,20 +4236,16 @@ impl Shell {
             Keysym::Delete => self.launcher.delete_forward(),
             Keysym::Left if ctrl => self.launcher.move_word(-1, shift),
             Keysym::Right if ctrl => self.launcher.move_word(1, shift),
-            // In the emoji picker plain arrow keys navigate the grid; in the
-            // wallpaper carousel they step between centered cards.
+            // In the emoji picker plain arrow keys navigate the grid; Ctrl+
+            // arrows still move the text cursor through the search query.
             Keysym::Left if emoji_mode => self.emoji_move(-1, 0, now),
             Keysym::Right if emoji_mode => self.emoji_move(1, 0, now),
-            Keysym::Left if wallpaper_mode => self.wallpaper_move(-1, now),
-            Keysym::Right if wallpaper_mode => self.wallpaper_move(1, now),
             Keysym::Left => self.launcher.move_cursor(-1, shift),
             Keysym::Right => self.launcher.move_cursor(1, shift),
             Keysym::Home => self.launcher.move_home(shift),
             Keysym::End => self.launcher.move_end(shift),
             Keysym::Up if emoji_mode => self.emoji_move(0, -1, now),
             Keysym::Down if emoji_mode => self.emoji_move(0, 1, now),
-            Keysym::Up if wallpaper_mode => self.wallpaper_move(-1, now),
-            Keysym::Down if wallpaper_mode => self.wallpaper_move(1, now),
             Keysym::Up if !self.launcher_scroll_busy(now) => {
                 self.launcher.move_selection(-1, self.launcher_visible_rows())
             }
@@ -4222,19 +4302,31 @@ impl Shell {
     }
 
     fn wallpaper_move(&mut self, delta: i32, now: Instant) {
-        let count = self.launcher.result_count();
+        let count = self.wallpapers.len();
         if count == 0 {
             return;
         }
-        let next = (self.launcher.selected as i64 + delta as i64)
-            .rem_euclid(count as i64) as usize;
-        if next == self.launcher.selected {
+        let next = wrapped_index(self.wallpaper_selected, delta, count);
+        if next == self.wallpaper_selected {
             return;
         }
-        self.launcher.pending_action = None;
-        self.launcher.selected = next;
+        self.wallpaper_selected = next;
         self.wallpaper_hover_origin = None;
         self.schedule_wallpaper_preview(now);
+        self.dirty = true;
+    }
+
+    fn wallpaper_activate(&mut self, now: Instant) {
+        let entry = self.wallpapers.get(self.wallpaper_selected).cloned();
+        self.wallpaper_pending = None;
+        if let Some(entry) = entry {
+            let path = entry.path.to_string_lossy().into_owned();
+            if self.wallpaper_previewed.as_deref() != Some(path.as_str()) {
+                self.wallpaper_previewed = Some(path);
+                crate::wallpaper::apply(&entry.path);
+            }
+        }
+        self.close_surface(now);
         self.dirty = true;
     }
 
@@ -4248,19 +4340,6 @@ impl Shell {
     }
 
     fn launcher_activate(&mut self, now: Instant) {
-        if self.launcher.mode == Mode::Wallpaper {
-            let entry = self.launcher.selected_entry().cloned();
-            self.wallpaper_pending = None;
-            if let Some(entry) = entry {
-                if self.wallpaper_previewed.as_deref() != Some(entry.value.as_str()) {
-                    self.wallpaper_previewed = Some(entry.value.clone());
-                    crate::wallpaper::apply(std::path::Path::new(&entry.value));
-                }
-            }
-            self.close_surface(now);
-            self.dirty = true;
-            return;
-        }
         if self.launcher.mode == Mode::Calc {
             self.launcher.activate_selected(&self.cfg);
             self.close_surface(now);
@@ -4290,13 +4369,11 @@ impl Shell {
             EntryKind::MenuCalc
             | EntryKind::MenuEmoji
             | EntryKind::MenuClipboard
-            | EntryKind::MenuWallpaper
             | EntryKind::App => false,
             EntryKind::Calc
             | EntryKind::Emoji
             | EntryKind::Clipboard
-            | EntryKind::ClipboardImage
-            | EntryKind::Wallpaper => true,
+            | EntryKind::ClipboardImage => true,
             // First activation only arms confirmation (keep the launcher open);
             // the second performs the action and closes.
             EntryKind::Shutdown | EntryKind::Reboot => before_pending == Some(entry.kind),
@@ -4618,6 +4695,14 @@ mod tests {
         assert_eq!(cyclic_offset(4.0, 0.0, 5.0), -1.0);
         assert_eq!(cyclic_offset(1.0, 4.0, 5.0), 2.0);
         assert_eq!(cyclic_offset(3.0, 0.0, 2.0), 1.0);
+    }
+
+    #[test]
+    fn wrapped_index_cycles_both_directions() {
+        assert_eq!(wrapped_index(0, -1, 5), 4);
+        assert_eq!(wrapped_index(4, 1, 5), 0);
+        assert_eq!(wrapped_index(2, 2, 5), 4);
+        assert_eq!(wrapped_index(0, 1, 0), 0);
     }
 
     #[test]

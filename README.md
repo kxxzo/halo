@@ -55,6 +55,7 @@ The binary acts as a client when given arguments; it talks to the daemon over
 halo launcher          # toggle launcher
 halo notifications     # toggle notification centre
 halo media             # toggle media panel
+halo wallpaper         # toggle wallpaper switcher
 halo close
 halo volume up|down|mute|<0..1>
 halo tray [index]      # open the tray item's dbusmenu
@@ -64,14 +65,15 @@ These replace the old `qs ipc call ...` bindings.
 
 ## Notes
 
-- Launcher tools (`>`) include calculator, emoji, clipboard, wallpaper,
-  shutdown and reboot. The built-in wallpaper switcher shows images in
-  `~/Pictures/Wallpapers` as a large center-focused carousel with parts of
-  the previous and next wallpapers peeking in from both sides. Hover, the
-  mouse wheel, or arrow keys change the centered wallpaper (previewing and
-  applying it live), the current wallpaper from `~/.cache/current_wallpaper`
-  starts centered, and Enter closes the switcher after applying through
-  `awww` across active outputs and regenerating the palette with `iris`.
+- Launcher tools (`>`) include calculator, emoji, clipboard, shutdown and
+  reboot. The standalone wallpaper switcher (`halo wallpaper`, bound to
+  `SUPER + P`) shows images in `~/Pictures/Wallpapers` as a large
+  center-focused carousel with parts of the previous and next wallpapers
+  peeking in from both sides. Hover, click, the mouse wheel, or arrow keys
+  change the centered wallpaper (previewing and applying it live), the current
+  wallpaper from `~/.cache/current_wallpaper` starts centered, and Enter or a
+  click closes the switcher after applying through `awww` across active
+  outputs and regenerating the palette with `iris`.
 - Palette reloads live from `~/.cache/iris/colors.json`; `bgs` is read from
   `~/.cache/iris/colors-quickshell.qml` (Qt `#AARRGGBB`).
 - `vendor/fontdue` is patched to rasterize glyphs lazily. Upstream parses every

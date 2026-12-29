@@ -267,6 +267,8 @@ pub fn draw(shell: &mut Shell, layout: &Layout, full: &mut PixmapMut, damage: Bo
         timer.mark("volume");
         p.draw_media(layout);
         timer.mark("media");
+        p.draw_wallpaper(layout);
+        timer.mark("wallpaper");
         p.draw_launcher(layout);
         timer.mark("launcher");
         p.draw_tray_menu(layout);
@@ -1155,29 +1157,6 @@ impl<'a> Painter<'a> {
         let mut rect = cell.rect;
         rect.y += cell.slide_y;
         let theme = self.theme;
-        if let Some(path) = &cell.image {
-            if let Some(img) =
-                self.images
-                    .cached_image(path, crate::wallpaper::THUMB_TARGET)
-            {
-                let r = self.local(rect);
-                images::draw_image_cover(
-                    &mut self.pix,
-                    &img,
-                    (r.x, r.y, r.w, r.h),
-                    WALLPAPER_RADIUS,
-                    a,
-                    self.clip,
-                );
-            } else {
-                self.fill_rect(
-                    rect,
-                    WALLPAPER_RADIUS,
-                    theme.surface_container_highest.scale_alpha(a),
-                );
-            }
-            return;
-        }
         let cx = rect.x + rect.w / 2.0;
         let cy = rect.y + rect.h / 2.0;
         let color = if cell.selected {
@@ -1208,11 +1187,6 @@ impl<'a> Painter<'a> {
             let saved = self.clip;
             if let Some(list_clip) = self.clip_to(launcher.list_rect) {
                 self.set_clip(Some(list_clip));
-                let wallpaper_selected = launcher
-                    .emoji_grid
-                    .iter()
-                    .any(|cell| cell.selected && cell.image.is_some());
-                let mut highlight_rect = None;
                 if let Some(mut highlight) = launcher.highlight {
                     let slide_y = launcher
                         .rows
@@ -1228,28 +1202,22 @@ impl<'a> Painter<'a> {
                         })
                         .unwrap_or(launcher.content_offset);
                     highlight.y += slide_y;
-                    if !wallpaper_selected {
-                        let list = launcher.list_rect;
-                        highlight.w = highlight.w.clamp(0.0, list.w);
-                        highlight.h = highlight.h.clamp(0.0, list.h);
-                        highlight.y = highlight.y.clamp(
-                            list.y,
-                            (list.y + list.h - highlight.h).max(list.y),
-                        );
-                        highlight.x = highlight.x.clamp(
-                            list.x,
-                            (list.x + list.w - highlight.w).max(list.x),
-                        );
-                    }
-                    if !wallpaper_selected {
-                        self.fill_rect(
-                            highlight,
-                            launcher.highlight_radius,
-                            theme.secondary_container.scale_alpha(reveal),
-                        );
-                    } else {
-                        highlight_rect = Some(highlight);
-                    }
+                    let list = launcher.list_rect;
+                    highlight.w = highlight.w.clamp(0.0, list.w);
+                    highlight.h = highlight.h.clamp(0.0, list.h);
+                    highlight.y = highlight.y.clamp(
+                        list.y,
+                        (list.y + list.h - highlight.h).max(list.y),
+                    );
+                    highlight.x = highlight.x.clamp(
+                        list.x,
+                        (list.x + list.w - highlight.w).max(list.x),
+                    );
+                    self.fill_rect(
+                        highlight,
+                        launcher.highlight_radius,
+                        theme.secondary_container.scale_alpha(reveal),
+                    );
                 }
                 for row in &launcher.outgoing_rows {
                     if row.alpha > 0.001 {
@@ -1272,23 +1240,6 @@ impl<'a> Painter<'a> {
                     if a > 0.001 {
                         self.draw_launcher_cell(cell, a);
                     }
-                }
-                if let Some(highlight) = highlight_rect {
-                    let r = self.local(highlight);
-                    let inset = 1.0;
-                    let w = (r.w - 2.0 * inset).max(0.0);
-                    let h = (r.h - 2.0 * inset).max(0.0);
-                    images::stroke_rounded_clipped(
-                        &mut self.pix,
-                        r.x + inset,
-                        r.y + inset,
-                        w,
-                        h,
-                        (WALLPAPER_RADIUS - inset).max(0.0),
-                        3.0,
-                        theme.primary.scale_alpha(reveal),
-                        self.clip,
-                    );
                 }
                 if let Some(thumb) = launcher.scroll_thumb {
                     self.fill_rect(
@@ -1689,6 +1640,70 @@ impl<'a> Painter<'a> {
         self.set_clip(saved);
     }
 
+    fn draw_wallpaper(&mut self, layout: &Layout) {
+        let Some(wallpaper) = &layout.wallpaper else {
+            return;
+        };
+        let theme = self.theme;
+        let reveal = layout.wallpaper_reveal.clamp(0.0, 1.0);
+        let saved = self.clip;
+        if let Some(clip) = self.clip_to(wallpaper.viewport) {
+            self.set_clip(Some(clip));
+            for card in &wallpaper.cards {
+                let a = card.alpha.clamp(0.0, 1.0);
+                if a <= 0.001 {
+                    continue;
+                }
+                if let Some(img) =
+                    self.images
+                        .cached_image(&card.path, crate::wallpaper::THUMB_TARGET)
+                {
+                    let r = self.local(card.rect);
+                    images::draw_image_cover(
+                        &mut self.pix,
+                        &img,
+                        (r.x, r.y, r.w, r.h),
+                        WALLPAPER_RADIUS,
+                        a,
+                        self.clip,
+                    );
+                } else {
+                    self.fill_rect(
+                        card.rect,
+                        WALLPAPER_RADIUS,
+                        theme.surface_container_highest.scale_alpha(a),
+                    );
+                }
+            }
+            let r = self.local(wallpaper.highlight);
+            let inset = 1.0;
+            let w = (r.w - 2.0 * inset).max(0.0);
+            let h = (r.h - 2.0 * inset).max(0.0);
+            images::stroke_rounded_clipped(
+                &mut self.pix,
+                r.x + inset,
+                r.y + inset,
+                w,
+                h,
+                (WALLPAPER_RADIUS - inset).max(0.0),
+                3.0,
+                theme.primary.scale_alpha(reveal),
+                self.clip,
+            );
+        }
+        self.set_clip(saved);
+        if wallpaper.empty && reveal > 0.001 {
+            self.text_center(
+                "No wallpapers in ~/Pictures/Wallpapers",
+                wallpaper.viewport.x + wallpaper.viewport.w / 2.0,
+                wallpaper.viewport.y + wallpaper.viewport.h / 2.0,
+                14.0,
+                theme.on_surface_variant.scale_alpha(reveal),
+                false,
+            );
+        }
+    }
+
     fn draw_hero(&mut self, layout: &Layout) {
         let Some((rect, radius, dim)) = layout.hero else {
             return;
@@ -1722,19 +1737,23 @@ impl<'a> Painter<'a> {
     }
 
     fn draw_media_close(&mut self, layout: &Layout) {
-        let Some((rect, hover)) = &layout.media_close else {
+        let (rect, hover, alpha) = if let Some((rect, hover)) = &layout.media_close {
+            (*rect, *hover, layout.media_reveal)
+        } else if let Some((rect, hover)) = &layout.wallpaper_close {
+            (*rect, *hover, layout.wallpaper_reveal)
+        } else {
             return;
         };
+        let alpha = alpha.clamp(0.0, 1.0);
         let theme = self.theme;
-        let alpha = layout.media_reveal.clamp(0.0, 1.0);
         let radius = rect.w / 2.0;
         self.fill_rect(
-            *rect,
+            rect,
             radius,
             theme.secondary_container.scale_alpha(alpha),
         );
-        if *hover {
-            self.fill_rect(*rect, radius, theme.hover().scale_alpha(alpha));
+        if hover {
+            self.fill_rect(rect, radius, theme.hover().scale_alpha(alpha));
         }
         self.glyph(
             "\u{f00d}",
