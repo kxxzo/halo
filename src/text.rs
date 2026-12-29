@@ -30,7 +30,7 @@ struct EmojiGlyph {
 pub struct FontSet {
     pub regular: Font,
     pub bold: Font,
-    cache: HashMap<(char, u32, bool, u8, u8), Arc<Glyph>>,
+    cache: HashMap<(char, u32, bool), Arc<Glyph>>,
     emoji: Option<Option<EmojiFont>>,
     emoji_family: Option<String>,
     emoji_cache: HashMap<(char, u32), Option<Arc<EmojiGlyph>>>,
@@ -387,28 +387,20 @@ impl FontSet {
             .sum()
     }
 
-    fn glyph_cache(&mut self, c: char, px: f32, bold: bool, qx: u8, qy: u8) -> Arc<Glyph> {
-        let key = (c, (px * 10.0) as u32, bold, qx, qy);
+    fn glyph_cache(&mut self, c: char, px: f32, bold: bool) -> Arc<Glyph> {
+        let key = (c, (px * 10.0) as u32, bold);
         if let Some(g) = self.cache.get(&key) {
             return g.clone();
         }
-        let glyph = if qx == 0 && qy == 0 {
-            let (metrics, bitmap) = self.font(bold).rasterize(c, px);
-            let width = metrics.width;
-            let height = metrics.height;
-            Arc::new(Glyph {
-                metrics,
-                bitmap: Arc::new(bitmap),
-                width,
-                height,
-            })
-        } else {
-            let base = self.glyph_cache(c, px, bold, 0, 0);
-            subpixel_glyph(&base, qx, qy)
-        };
-        // Keep the phase-expanded glyph cache bounded like the emoji cache.
+        let (metrics, bitmap) = self.font(bold).rasterize(c, px);
+        let glyph = Arc::new(Glyph {
+            metrics,
+            bitmap: Arc::new(bitmap),
+            width: metrics.width,
+            height: metrics.height,
+        });
         if self.cache.len() >= 4096 {
-            self.cache.retain(|k, _| k.3 == 0 && k.4 == 0);
+            self.cache.clear();
         }
         self.cache.insert(key, glyph.clone());
         glyph
@@ -439,20 +431,22 @@ impl FontSet {
         bold: bool,
     ) {
         let mut pen = x;
+        // Snap the baseline to the pixel grid so every glyph in a line shares
+        // the same vertical subpixel phase and is rasterized directly rather
+        // than bilinearly resampled.
+        let baseline = baseline.round();
         for c in text.chars() {
             if c == '\n' {
                 continue;
             }
-            let raw = self.glyph_cache(c, px, bold, 0, 0);
-            let gx = pen + raw.metrics.xmin as f32;
-            let gy = baseline - (raw.metrics.ymin + raw.metrics.height as i32) as f32;
-            let (gxi, qx) = quantize_subpixel(gx);
-            let (gyi, qy) = quantize_subpixel(gy);
-            let glyph = if qx == 0 && qy == 0 {
-                raw.clone()
-            } else {
-                self.glyph_cache(c, px, bold, qx, qy)
-            };
+            let glyph = self.glyph_cache(c, px, bold);
+            let gx = pen + glyph.metrics.xmin as f32;
+            let gy = baseline - (glyph.metrics.ymin + glyph.metrics.height as i32) as f32;
+            // Snap glyph origins to whole pixels. The old quarter-pixel
+            // bilinear phase made static text look soft/blurred compared to a
+            // terminal's directly rasterized glyphs.
+            let gxi = gx.round() as i32;
+            let gyi = gy.round() as i32;
             blend_mask(
                 pixmap,
                 &glyph.bitmap,
@@ -464,7 +458,7 @@ impl FontSet {
                 i32::MAX,
                 self.clip,
             );
-            pen += raw.metrics.advance_width;
+            pen += glyph.metrics.advance_width;
         }
     }
 
@@ -492,7 +486,7 @@ impl FontSet {
         let mut min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         for c in chars {
-            let glyph = self.glyph_cache(c, px, bold, 0, 0);
+            let glyph = self.glyph_cache(c, px, bold);
             let m = &glyph.metrics;
             if m.width > 0 && m.height > 0 {
                 let left = pen + m.xmin as f32;
@@ -511,27 +505,22 @@ impl FontSet {
             return false;
         }
         let dx = cx - (min_x + max_x) / 2.0;
-        let baseline = cy - (min_y + max_y) / 2.0;
+        let baseline = (cy - (min_y + max_y) / 2.0).round();
         let clip = self.clip;
         let mut drawn = false;
         let mut pen = 0.0f32;
-        for (advance, c, glyph) in glyphs {
+        for (advance, _c, glyph) in glyphs {
             let m = &glyph.metrics;
             if m.width > 0 && m.height > 0 {
                 let x = dx + pen + m.xmin as f32;
                 let y = baseline - (m.ymin + m.height as i32) as f32;
-                let (xi, qx) = quantize_subpixel(x);
-                let (yi, qy) = quantize_subpixel(y);
-                let g = if qx == 0 && qy == 0 {
-                    glyph.clone()
-                } else {
-                    self.glyph_cache(c, px, bold, qx, qy)
-                };
+                let xi = x.round() as i32;
+                let yi = y.round() as i32;
                 blend_mask(
                     pixmap,
-                    &g.bitmap,
-                    g.width,
-                    g.height,
+                    &glyph.bitmap,
+                    glyph.width,
+                    glyph.height,
                     xi as f32,
                     yi as f32,
                     color,
@@ -668,70 +657,6 @@ impl FontSet {
         out
     }
 
-}
-
-/// Quantize a fractional text origin to a quarter-pixel phase. Keeping the
-/// phase in the glyph cache lets text slide smoothly during spring animation
-/// instead of snapping each glyph by a whole pixel every frame.
-fn quantize_subpixel(value: f32) -> (i32, u8) {
-    let base = value.floor();
-    let phase = ((value - base) * 4.0).round() as i32;
-    if phase >= 4 {
-        (base as i32 + 1, 0)
-    } else if phase <= 0 {
-        (base as i32, 0)
-    } else {
-        (base as i32, phase as u8)
-    }
-}
-
-/// Produce a quarter-pixel-shifted copy of a glyph alpha mask using bilinear
-/// coverage propagation. The unshifted glyph stays exact/crisp; shifted phases
-/// only appear while text is moving between pixel positions.
-fn subpixel_glyph(base: &Glyph, qx: u8, qy: u8) -> Arc<Glyph> {
-    let sw = base.width as i32;
-    let sh = base.height as i32;
-    if sw <= 0 || sh <= 0 {
-        return Arc::new(Glyph {
-            metrics: base.metrics,
-            bitmap: Arc::new(Vec::new()),
-            width: 0,
-            height: 0,
-        });
-    }
-    let dw = base.width as i32 + i32::from(qx != 0);
-    let dh = base.height as i32 + i32::from(qy != 0);
-    let fx = qx as f32 / 4.0;
-    let fy = qy as f32 / 4.0;
-    let src = &base.bitmap;
-    let sample = |x: i32, y: i32| -> f32 {
-        if x < 0 || y < 0 || x >= sw || y >= sh {
-            0.0
-        } else {
-            src[(y * sw + x) as usize] as f32
-        }
-    };
-    let mut out = vec![0u8; (dw * dh) as usize];
-    for dy in 0..dh {
-        let sy = dy as f32 - fy;
-        let y0 = sy.floor() as i32;
-        let ty = sy - y0 as f32;
-        for dx in 0..dw {
-            let sx = dx as f32 - fx;
-            let x0 = sx.floor() as i32;
-            let tx = sx - x0 as f32;
-            let top = sample(x0, y0) * (1.0 - tx) + sample(x0 + 1, y0) * tx;
-            let bot = sample(x0, y0 + 1) * (1.0 - tx) + sample(x0 + 1, y0 + 1) * tx;
-            let v = top * (1.0 - ty) + bot * ty;
-            out[(dy * dw as i32 + dx) as usize] = v.round().clamp(0.0, 255.0) as u8;
-        }
-    }
-    Arc::new(Glyph {
-        metrics: base.metrics,
-        bitmap: Arc::new(out),
-        width: dw as usize,
-        height: dh as usize,
-    })
 }
 
 fn blend_rgba(
