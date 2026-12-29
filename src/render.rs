@@ -1675,18 +1675,25 @@ impl<'a> Painter<'a> {
                     );
                 }
             }
-            let r = self.local(wallpaper.highlight);
-            let inset = 1.0;
-            let w = (r.w - 2.0 * inset).max(0.0);
-            let h = (r.h - 2.0 * inset).max(0.0);
+            // Draw the selection ring slightly outside the wallpaper so it
+            // frames the image instead of overlapping its edges.
+            let focus = wallpaper.highlight;
+            let outer = crate::state::WALLPAPER_RING_GAP
+                + crate::state::WALLPAPER_RING_WIDTH;
+            let r = self.local(Rect::new(
+                focus.x - outer,
+                focus.y - outer,
+                focus.w + 2.0 * outer,
+                focus.h + 2.0 * outer,
+            ));
             images::stroke_rounded_clipped(
                 &mut self.pix,
-                r.x + inset,
-                r.y + inset,
-                w,
-                h,
-                (WALLPAPER_RADIUS - inset).max(0.0),
-                3.0,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                WALLPAPER_RADIUS + outer,
+                crate::state::WALLPAPER_RING_WIDTH,
                 theme.primary.scale_alpha(reveal),
                 self.clip,
             );

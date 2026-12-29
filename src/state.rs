@@ -97,6 +97,12 @@ pub const EMOJI_STEP: f32 = EMOJI_CELL + EMOJI_GAP;
 /// neighbouring cards peeking in from both sides.
 pub const WALLPAPER_GAP: f32 = 14.0;
 pub const WALLPAPER_RADIUS: f32 = 12.0;
+/// Gap between the centered wallpaper and its selection ring.
+pub const WALLPAPER_RING_GAP: f32 = 4.0;
+/// Thickness of the selection ring drawn around the centered wallpaper.
+pub const WALLPAPER_RING_WIDTH: f32 = 3.0;
+/// Vertical breathing room so the ring is never clipped.
+const WALLPAPER_PAD: f32 = 8.0;
 const WALLPAPER_CENTER_RATIO: f32 = 0.76;
 pub const MEDIA_SLIDER_H: f32 = 18.0;
 pub const MEDIA_CONTROLS_H: f32 = 36.0;
@@ -1002,9 +1008,10 @@ pub struct Shell {
     wallpaper_requested: HashSet<PathBuf>,
     wallpaper_last_selected: Option<usize>,
     wallpaper_last_count: usize,
-    /// Pointer position that triggered the last hover selection so tiny
-    /// motion after the carousel recenters cannot cascade to the next card.
-    wallpaper_hover_origin: Option<(f32, f32)>,
+    /// Side zone (left/right) of the carousel the pointer is currently in.
+    /// Keeps hover selection one-step: sliding cards under a still cursor must
+    /// not keep advancing to the next wallpaper.
+    wallpaper_hover_side: Option<i32>,
     /// True when the previous tick had tweens running, so the first tick
     /// after they finish paints one final exact-target frame.
     was_animating: bool,
@@ -1177,7 +1184,7 @@ impl Shell {
             wallpaper_requested: HashSet::new(),
             wallpaper_last_selected: None,
             wallpaper_last_count: 0,
-            wallpaper_hover_origin: None,
+            wallpaper_hover_side: None,
             was_animating: false,
             dirty: true,
         };
@@ -1399,7 +1406,7 @@ impl Shell {
 
     fn wallpaper_height(&self) -> f32 {
         let (_, card_h, _) = self.wallpaper_carousel();
-        self.bar_height() + card_h + BOTTOM_INSET
+        self.bar_height() + WALLPAPER_PAD + card_h + BOTTOM_INSET
     }
 
     fn request_wallpaper_thumb(&mut self, path: &str) {
@@ -2111,7 +2118,7 @@ impl Shell {
             self.wallpaper_last_selected = None;
             self.wallpaper_last_count = 0;
             self.wallpaper_pending = None;
-            self.wallpaper_hover_origin = None;
+            self.wallpaper_hover_side = None;
             self.wallpaper_requested.clear();
             self.wallpaper_previewed = self
                 .wallpapers
@@ -3048,8 +3055,9 @@ impl Shell {
             layout.pill.x + INSET,
             layout.pill.y + self.bar_height(),
             (layout.pill.w - 2.0 * INSET).max(1.0),
-            card_h,
+            card_h + 2.0 * WALLPAPER_PAD,
         );
+        let card_y = viewport.y + WALLPAPER_PAD;
         let center_x = viewport.x + (viewport.w - card_w) / 2.0;
         let count = self.wallpapers.len();
         if count == 0 {
@@ -3078,7 +3086,7 @@ impl Shell {
                 continue;
             }
             let x = center_x + offset * step;
-            let rect = Rect::new(x, viewport.y, card_w, card_h);
+            let rect = Rect::new(x, card_y, card_w, card_h);
             let visible_x0 = rect.x.max(viewport.x);
             let visible_x1 = (rect.x + rect.w).min(viewport.x + viewport.w);
             if visible_x1 <= visible_x0 + 0.5 {
@@ -3108,7 +3116,7 @@ impl Shell {
         layout.wallpaper = Some(WallpaperLayout {
             viewport,
             cards,
-            highlight: Rect::new(center_x, viewport.y, card_w, card_h),
+            highlight: Rect::new(center_x, card_y, card_w, card_h),
             empty: count == 0,
         });
     }
@@ -3790,7 +3798,6 @@ impl Shell {
         }
         self.pointer = (x, y);
         self.hovered = true;
-        self.wallpaper_hover_origin = None;
         self.preview = false;
         self.menu_close_at = None;
         self.dirty = true;
@@ -3820,6 +3827,7 @@ impl Shell {
         self.hover_action = None;
         self.menu_hover_row = None;
         self.tray_menu_hovered = false;
+        self.wallpaper_hover_side = None;
         if self.surface == Surface::Tray {
             self.menu_close_at = Some(now + Duration::from_millis(120));
         }
@@ -3832,17 +3840,33 @@ impl Shell {
         let action = layout.hit(x, y);
         self.hover_action = action;
         if self.surface == Surface::Wallpaper {
-            if let Some(Action::WallpaperCard(i)) = action {
-                if self.wallpaper_selected != i && i < self.wallpapers.len() {
-                    let moved = self.wallpaper_hover_origin.map_or(true, |(ox, oy)| {
-                        (x - ox).hypot(y - oy) >= 18.0
-                    });
-                    if moved {
-                        self.wallpaper_selected = i;
-                        self.wallpaper_hover_origin = Some((x, y));
-                        self.schedule_wallpaper_preview(now);
+            // Side hover zones are fixed relative to the centered card, not to
+            // the cards sliding underneath the cursor. Entering a side zone
+            // previews one adjacent wallpaper; staying in the zone does not
+            // keep advancing as the carousel settles.
+            let side = layout.wallpaper.as_ref().and_then(|wallpaper| {
+                if !wallpaper.viewport.contains(x, y) {
+                    return None;
+                }
+                let focus = wallpaper.highlight;
+                if x < focus.x {
+                    Some(-1)
+                } else if x > focus.right() {
+                    Some(1)
+                } else {
+                    Some(0)
+                }
+            });
+            match side {
+                Some(dir) if dir != 0 => {
+                    if self.wallpaper_hover_side != Some(dir) {
+                        self.wallpaper_hover_side = Some(dir);
+                        if self.wallpapers.len() > 1 {
+                            self.wallpaper_move(dir, now);
+                        }
                     }
                 }
+                Some(_) | None => self.wallpaper_hover_side = None,
             }
         }
         match self.drag {
@@ -3952,11 +3976,16 @@ impl Shell {
                 Some(Action::MediaNext) => self.media_next(),
                 Some(Action::MediaClose) => self.close_surface(now),
                 Some(Action::WallpaperClose) => self.close_surface(now),
-                Some(Action::WallpaperCard(i)) => {
-                    if i < self.wallpapers.len() {
-                        self.wallpaper_selected = i;
+                Some(Action::WallpaperCard(_)) => {
+                    if let Some(wallpaper) = &layout.wallpaper {
+                        if wallpaper.highlight.contains(x, y) {
+                            self.wallpaper_activate(now);
+                        } else {
+                            let dir = if x < wallpaper.highlight.x { -1 } else { 1 };
+                            self.wallpaper_hover_side = Some(dir);
+                            self.wallpaper_move(dir, now);
+                        }
                     }
-                    self.wallpaper_activate(now);
                 }
                 Some(Action::MediaSeek) => {
                     if let Some(media) = &layout.media {
@@ -4311,7 +4340,6 @@ impl Shell {
             return;
         }
         self.wallpaper_selected = next;
-        self.wallpaper_hover_origin = None;
         self.schedule_wallpaper_preview(now);
         self.dirty = true;
     }
