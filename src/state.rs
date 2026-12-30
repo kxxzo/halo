@@ -892,6 +892,8 @@ pub struct Layout {
     pub launcher: Option<LauncherLayout>,
     pub tray_menu: Option<TrayMenuLayout>,
     pub osd: Option<(Rect, String, f32)>,
+    /// Use subpixel glyph positioning while any layout/spring is moving text.
+    pub text_subpixel: bool,
     pub hits: Vec<Hit>,
 }
 
@@ -2497,12 +2499,22 @@ impl Shell {
         // width tweens both edges move by fractions of a pixel. Rounding here
         // made the pill jump sideways one pixel at a time.
         let pill = Rect::new((width - w) / 2.0, self.top_margin(), w, h);
+        // Only use subpixel glyph phases for springs that actually move text;
+        // unrelated fades/sliders should keep stationary text pixel-snapped.
+        let text_subpixel = self.anims.width.active(now)
+            || self.anims.height.active(now)
+            || self.anims.date.active(now)
+            || self.anims.date_gap.active(now)
+            || self.anims.control_morph.active(now)
+            || self.anims.launcher_scroll.active(now)
+            || self.row_transition_at.is_some();
         let mut layout = Layout {
             width,
             pill,
             height_anim: h,
             control_morph: self.anims.control_morph.value(now).clamp(0.0, 1.0),
             bar: Rect::new(pill.x, pill.y, w, self.bar_height()),
+            text_subpixel,
             ..Default::default()
         };
 

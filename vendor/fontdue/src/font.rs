@@ -560,6 +560,63 @@ impl Font {
         self.rasterize_indexed_subpixel(self.lookup_glyph_index(character), px)
     }
 
+    /// Rasterize a glyph with a fractional pixel shift to the right/down,
+    /// keeping the bitmap anchored at the same integer origin as the unshifted
+    /// rasterization. This lets animated text move smoothly in subpixel steps
+    /// without resampling an already-rasterized mask (which blurs it).
+    pub fn rasterize_indexed_shifted(
+        &self,
+        index: u16,
+        px: f32,
+        shift_x: f32,
+        shift_y: f32,
+    ) -> (Metrics, Vec<u8>) {
+        if px <= 0.0 {
+            return (Metrics::default(), Vec::new());
+        }
+        let glyph = self.glyph(index);
+        let scale = self.scale_factor(px);
+        let bounds = glyph.bounds.scale(scale);
+        let mut offset_x = fract(bounds.xmin);
+        if is_negative(offset_x) {
+            offset_x += 1.0;
+        }
+        let mut offset_y = fract(1.0 - fract(bounds.height) - fract(bounds.ymin));
+        if is_negative(offset_y) {
+            offset_y += 1.0;
+        }
+        offset_x += shift_x;
+        offset_y += shift_y;
+        let xmin = as_i32(floor(bounds.xmin));
+        let ymin = as_i32(floor(bounds.ymin));
+        let width = as_i32(ceil(bounds.width + offset_x)) as usize;
+        let height = as_i32(ceil(bounds.height + offset_y)) as usize;
+        let metrics = Metrics {
+            xmin,
+            ymin,
+            width,
+            height,
+            advance_width: scale * glyph.advance_width,
+            advance_height: scale * glyph.advance_height,
+            bounds,
+        };
+        let mut canvas = Raster::new(width, height);
+        canvas.draw(&glyph, scale, scale, offset_x, offset_y);
+        (metrics, canvas.get_bitmap())
+    }
+
+    /// Rasterize a character with a fractional pixel shift. See
+    /// [`Font::rasterize_indexed_shifted`].
+    pub fn rasterize_shifted(
+        &self,
+        character: char,
+        px: f32,
+        shift_x: f32,
+        shift_y: f32,
+    ) -> (Metrics, Vec<u8>) {
+        self.rasterize_indexed_shifted(self.lookup_glyph_index(character), px, shift_x, shift_y)
+    }
+
     /// Retrieves the layout metrics and rasterized bitmap at the given index. You normally want to
     /// be using rasterize(char, f32) instead, unless your glyphs are pre-indexed.
     /// # Arguments
