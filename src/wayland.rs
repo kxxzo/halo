@@ -683,7 +683,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let width = cfg.general.window_width as u32;
     let height = cfg.general.window_height as u32;
-    let exclusive_zone = cfg.general.top_margin + cfg.general.bar_height + 4;
+    // Reserve exactly the idle pill footprint; there is no painted shadow
+    // outside it, so any extra reservation would leave dead space below the
+    // island.
+    let exclusive_zone = cfg.general.top_margin + cfg.general.bar_height;
     let pool_size = (width as usize)
         .checked_mul(height as usize)
         .and_then(|pixels| pixels.checked_mul(4))

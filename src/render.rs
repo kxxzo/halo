@@ -1433,7 +1433,14 @@ impl<'a> Painter<'a> {
         let mut drew = false;
         if let Some(icon) = &row.icon {
             let target = if row.image { 112 } else { 28 };
-            if let Some(img) = self.images.image(icon, target) {
+            let img = if row.image {
+                self.images.image(icon, target)
+            } else {
+                // App icons are preloaded/refreshed asynchronously; never
+                // clobber a frame with a synchronous icon decode.
+                self.images.cached_image(icon, target)
+            };
+            if let Some(img) = img {
                 let r = self.local(icon_rect);
                 if row.image {
                     images::draw_image_cover(

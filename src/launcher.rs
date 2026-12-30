@@ -11,7 +11,7 @@ use crate::notifications::format_received_time;
 const MAX_QUERY_BYTES: usize = 8192;
 const MAX_EVAL_BYTES: usize = 512;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AppEntry {
     pub id: String,
     pub name: String,
@@ -71,7 +71,7 @@ pub struct Entry {
     pub enter: Option<Mode>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Frecency {
     pub v: f64,
     pub t: f64,
@@ -244,20 +244,21 @@ impl Launcher {
         self.frecency = load_frecency();
     }
 
-    /// Install the app list/frecency scanned on a background thread at
-    /// startup. Returns true if this was the first load (caller refreshes).
+    /// Install an app list/frecency snapshot scanned on a background thread.
+    /// Returns true when anything changed (or this was the first load) so the
+    /// caller can refresh the visible results without redrawing needlessly.
     pub fn install_apps(
         &mut self,
         apps: Vec<AppEntry>,
         frecency: HashMap<String, Frecency>,
     ) -> bool {
-        if self.loaded {
-            return false;
+        let changed = !self.loaded || self.apps != apps || self.frecency != frecency;
+        if changed {
+            self.apps = apps;
+            self.frecency = frecency;
         }
-        self.apps = apps;
-        self.frecency = frecency;
         self.loaded = true;
-        true
+        changed
     }
 
     fn set_results(&mut self, results: Vec<Entry>) {
@@ -373,12 +374,6 @@ impl Launcher {
 
     pub fn show_list(&self) -> bool {
         self.mode != Mode::Calc
-    }
-
-    /// Number of rows the tool menu always reserves, even while filtering, so
-    /// typing in the tool list does not make the island jump up and down.
-    pub fn tool_count() -> usize {
-        6
     }
 
     pub fn result_count(&self) -> usize {
@@ -1622,6 +1617,29 @@ fn desktop_roots() -> Vec<PathBuf> {
     roots
 }
 
+/// Scan desktop entries and frecency off the UI thread and deliver them as a
+/// `LauncherData` event. Called whenever the launcher opens so newly installed
+/// applications show up without blocking the opening animation. At most one
+/// scan is in flight at a time.
+pub fn refresh_apps_async(tx: calloop::channel::Sender<crate::AppEvent>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    if ACTIVE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("launcher-refresh".into())
+        .spawn(move || {
+            let apps = scan_apps();
+            let frecency = load_frecency();
+            ACTIVE.store(false, Ordering::Release);
+            let _ = tx.send(crate::AppEvent::LauncherData { apps, frecency });
+        });
+    if spawned.is_err() {
+        ACTIVE.store(false, Ordering::Release);
+    }
+}
+
 pub fn scan_apps() -> Vec<AppEntry> {
     let mut entries = Vec::new();
     for root in desktop_roots() {
@@ -2423,6 +2441,33 @@ mod tests {
             clipboard_index: None,
             enter: None,
         }
+    }
+
+    fn app(id: &str) -> AppEntry {
+        AppEntry {
+            id: id.to_string(),
+            name: id.to_string(),
+            name_lower: id.to_lowercase(),
+            generic_lower: String::new(),
+            keywords: Vec::new(),
+            exec: id.to_string(),
+            icon: String::new(),
+            terminal: false,
+        }
+    }
+
+    #[test]
+    fn install_apps_refreshes_when_the_list_changes() {
+        let mut l = Launcher::new();
+        let first = vec![app("a"), app("b")];
+        assert!(l.install_apps(first.clone(), HashMap::new()));
+        assert!(!l.install_apps(first, HashMap::new()));
+        let mut updated = vec![app("a"), app("b"), app("c")];
+        assert!(l.install_apps(updated.clone(), HashMap::new()));
+        assert_eq!(l.apps, updated);
+        updated[0].name.push_str(" renamed");
+        assert!(l.install_apps(updated.clone(), HashMap::new()));
+        assert_eq!(l.apps, updated);
     }
 
     #[test]

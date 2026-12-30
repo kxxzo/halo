@@ -1452,6 +1452,41 @@ impl Shell {
             });
     }
 
+    /// Load an app icon asynchronously and cache it under its icon name, so
+    /// row rendering can always use the cached path without decoding on the
+    /// UI thread.
+    fn request_icon(&mut self, name: &str) {
+        const TARGET: u32 = 28;
+        if name.is_empty() || self.images.is_known(name, TARGET) || !self.images.is_indexed() {
+            return;
+        }
+        let key = (name.to_string(), TARGET);
+        if !self.image_requests.insert(key.clone()) {
+            return;
+        }
+        let Some(path) = self.images.resolve(name) else {
+            self.image_requests.remove(&key);
+            self.images.insert_cached(name, TARGET, None);
+            return;
+        };
+        let tx = self.tx.clone();
+        let cache_name = name.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("icon-load".into())
+            .spawn(move || {
+                let image = crate::images::load_image(&path, TARGET).map(Arc::new);
+                let _ = tx.send(AppEvent::ImageLoaded {
+                    name: cache_name,
+                    target: TARGET,
+                    image,
+                });
+                unsafe { libc::malloc_trim(0); }
+            });
+        if spawned.is_err() {
+            self.image_requests.remove(&key);
+        }
+    }
+
     fn schedule_wallpaper_preview(&mut self, now: Instant) {
         if self.surface != Surface::Wallpaper {
             return;
@@ -1490,8 +1525,6 @@ impl Shell {
     fn launcher_rows(&self) -> usize {
         let visible = self.launcher_visible_rows();
         match self.launcher.mode {
-            // Keep the tool list height fixed while the query filters it.
-            Mode::Menu => Launcher::tool_count().clamp(1, visible),
             Mode::Emoji => {
                 let cols = self.emoji_columns();
                 let count = self.launcher.result_count();
@@ -1976,15 +2009,18 @@ impl Shell {
                 self.dirty = true;
             }
             AppEvent::LauncherData { apps, frecency } => {
-                if self.launcher.install_apps(apps, frecency) {
-                    if self.surface == Surface::Launcher {
-                        self.launcher.refresh();
-                    }
+                if self.launcher.install_apps(apps, frecency)
+                    && self.surface == Surface::Launcher
+                {
+                    self.launcher.refresh();
                     self.dirty = true;
                 }
             }
             AppEvent::IconIndex(index) => {
                 self.images.install_index(index);
+                if self.surface == Surface::Launcher {
+                    self.dirty = true;
+                }
             }
             AppEvent::PreloadedIcons(icons) => {
                 let redraw = self.surface == Surface::Launcher;
@@ -2152,6 +2188,9 @@ impl Shell {
             self.tray_anchor = 0.0;
         }
         if surface == Surface::Launcher {
+            // Pick up apps installed since the last open without delaying the
+            // opening animation; the scan runs on a background thread.
+            crate::launcher::refresh_apps_async(self.tx.clone());
             self.last_mode = None;
             self.last_results_rev = 0;
             self.last_rows.clear();
@@ -3508,6 +3547,22 @@ impl Shell {
                     });
                 }
             }
+        }
+        // Resolve any app icons that were not preloaded at startup (e.g. a
+        // newly installed app) off the UI thread.
+        let mut missing_icons = Vec::new();
+        for row in &rows {
+            if row.image {
+                continue;
+            }
+            if let Some(icon) = &row.icon {
+                if !self.images.is_known(icon, 28) {
+                    missing_icons.push(icon.clone());
+                }
+            }
+        }
+        for icon in missing_icons {
+            self.request_icon(&icon);
         }
         // View switches slide the whole content block linearly (outgoing
         // upward, incoming from below) with no opacity fade. Filter changes

@@ -170,6 +170,10 @@ impl ImageStore {
         self.indexed = true;
     }
 
+    pub fn is_indexed(&self) -> bool {
+        self.indexed
+    }
+
     pub fn resolve(&mut self, name: &str) -> Option<PathBuf> {
         if name.is_empty() {
             return None;
