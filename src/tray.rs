@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use calloop::channel::Sender;
 use zbus::blocking::Connection;
@@ -54,10 +54,24 @@ pub enum TrayEvent {
     Menu { service: String, path: String, id: i32, entries: Vec<TrayMenuEntry> },
 }
 
+enum Wake {
+    Registered(String),
+    ItemSignal(String),
+    OwnerGone(String),
+}
+
+#[derive(Clone, Debug)]
+struct TrackedItem {
+    bus: String,
+    path: String,
+    owner: String,
+}
+
 struct WatcherShared {
-    items: Mutex<Vec<String>>,
+    items: Mutex<Vec<TrackedItem>>,
     host: Mutex<bool>,
     conn: OnceLock<Connection>,
+    wake: std::sync::mpsc::Sender<Wake>,
 }
 
 impl WatcherShared {
@@ -85,30 +99,74 @@ impl WatcherShared {
         }
     }
 
-    fn register(&self, service: String) {
-        if service.is_empty() || service.len() > 255 {
+    fn register(&self, bus: String, path: String, owner: String) {
+        if bus.is_empty() || bus.len() > 255 {
             return;
         }
         {
             let mut items = self.items.lock().unwrap();
-            if items.iter().any(|s| s == &service) {
+            if let Some(existing) = items
+                .iter_mut()
+                .find(|item| item.bus == bus && item.path == path)
+            {
+                // Re-registration may come from a new connection while the
+                // old owner's NameOwnerChanged is still in flight.
+                existing.owner = owner;
+                drop(items);
+                let _ = self.wake.send(Wake::Registered(bus));
                 return;
             }
             if items.len() >= MAX_TRAY_ITEMS {
                 return;
             }
-            items.push(service.clone());
+            items.push(TrackedItem {
+                bus: bus.clone(),
+                path,
+                owner,
+            });
         }
-        self.emit_registered(&service);
+        self.emit_registered(&bus);
         self.emit_host_changed();
+        // Fetch the item immediately instead of waiting for the next poll.
+        let _ = self.wake.send(Wake::Registered(bus));
     }
 
-    fn unregister(&self, service: &str) {
-        {
+    fn remove_where<F>(&self, matches: F) -> Vec<TrackedItem>
+    where
+        F: Fn(&TrackedItem) -> bool,
+    {
+        let removed = {
             let mut items = self.items.lock().unwrap();
-            items.retain(|s| s != service);
+            let mut removed = Vec::new();
+            let mut kept = Vec::with_capacity(items.len());
+            for item in items.drain(..) {
+                if matches(&item) {
+                    removed.push(item);
+                } else {
+                    kept.push(item);
+                }
+            }
+            *items = kept;
+            removed
+        };
+        for item in &removed {
+            self.emit_unregistered(&item.bus);
         }
-        self.emit_unregistered(service);
+        removed
+    }
+
+    fn items_matching_owner(&self, owner: &str) -> Vec<TrackedItem> {
+        self.items
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|item| item.owner == owner || item.bus == owner)
+            .cloned()
+            .collect()
+    }
+
+    fn items_snapshot(&self) -> Vec<TrackedItem> {
+        self.items.lock().unwrap().clone()
     }
 
     fn emit_host_changed(&self) {
@@ -135,15 +193,19 @@ impl Watcher {
         service: String,
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) {
-        let resolved = if service.starts_with('/') {
-            header
-                .sender()
-                .map(|s| s.to_string())
-                .unwrap_or(service)
+        let owner = header.sender().map(|s| s.to_string());
+        if service.starts_with('/') {
+            // Object-path form: the item lives on the caller's connection.
+            if let Some(owner) = owner {
+                self.shared.register(owner.clone(), service, owner);
+            }
         } else {
-            service
-        };
-        self.shared.register(resolved);
+            self.shared.register(
+                service,
+                "/StatusNotifierItem".to_string(),
+                owner.unwrap_or_default(),
+            );
+        }
     }
 
     fn register_status_notifier_host(
@@ -157,7 +219,13 @@ impl Watcher {
 
     #[zbus(property)]
     fn registered_status_notifier_items(&self) -> Vec<String> {
-        self.shared.items.lock().unwrap().clone()
+        self.shared
+            .items
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|item| item.bus.clone())
+            .collect()
     }
 
     #[zbus(property)]
@@ -172,10 +240,12 @@ impl Watcher {
 }
 
 pub fn start(tx: Sender<AppEvent>) {
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel::<Wake>();
     let shared = Arc::new(WatcherShared {
         items: Mutex::new(Vec::new()),
         host: Mutex::new(true),
         conn: OnceLock::new(),
+        wake: wake_tx.clone(),
     });
     let watcher = Watcher {
         shared: shared.clone(),
@@ -188,6 +258,7 @@ pub fn start(tx: Sender<AppEvent>) {
             let pid = std::process::id();
             let host_name = format!("org.kde.StatusNotifierHost-{pid}");
             let result = zbus::blocking::connection::Builder::session()
+                .map(|b| b.method_timeout(Duration::from_millis(1000)))
                 .and_then(|b| b.name("org.kde.StatusNotifierWatcher"))
                 .and_then(|b| b.serve_at("/StatusNotifierWatcher", watcher))
                 .and_then(|b| b.build());
@@ -195,22 +266,143 @@ pub fn start(tx: Sender<AppEvent>) {
                 Ok(conn) => {
                     let _ = shared_thread.conn.set(conn.clone());
                     let _ = conn.request_name(host_name.as_str());
-                    // Refresh existing items and detect vanished owners.
-                    let mut tick = 0u32;
+
+                    // React to tray item changes and disappearances as they
+                    // happen instead of polling slowly for them.
+                    let owner_rule = (|| -> zbus::Result<zbus::MatchRule<'static>> {
+                        Ok(zbus::MatchRule::builder()
+                            .msg_type(zbus::message::Type::Signal)
+                            .sender("org.freedesktop.DBus")?
+                            .interface("org.freedesktop.DBus")?
+                            .member("NameOwnerChanged")?
+                            .build())
+                    })();
+                    spawn_signal_listener(
+                        conn.clone(),
+                        wake_tx.clone(),
+                        owner_rule,
+                        "tray-name-watch",
+                        |msg| {
+                            let body = msg.body();
+                            let Ok((name, _old, new_owner)) =
+                                body.deserialize::<(String, String, String)>()
+                            else {
+                                return None;
+                            };
+                            new_owner.is_empty().then_some(Wake::OwnerGone(name))
+                        },
+                    );
+                    let item_rule = (|| -> zbus::Result<zbus::MatchRule<'static>> {
+                        Ok(zbus::MatchRule::builder()
+                            .msg_type(zbus::message::Type::Signal)
+                            .interface("org.kde.StatusNotifierItem")?
+                            .build())
+                    })();
+                    spawn_signal_listener(
+                        conn.clone(),
+                        wake_tx.clone(),
+                        item_rule,
+                        "tray-item-watch",
+                        |msg| {
+                            msg.header()
+                                .sender()
+                                .map(|sender| Wake::ItemSignal(sender.to_string()))
+                        },
+                    );
+                    let prop_rule = (|| -> zbus::Result<zbus::MatchRule<'static>> {
+                        Ok(zbus::MatchRule::builder()
+                            .msg_type(zbus::message::Type::Signal)
+                            .interface("org.freedesktop.DBus.Properties")?
+                            .member("PropertiesChanged")?
+                            .add_arg("org.kde.StatusNotifierItem")?
+                            .build())
+                    })();
+                    spawn_signal_listener(
+                        conn.clone(),
+                        wake_tx.clone(),
+                        prop_rule,
+                        "tray-prop-watch",
+                        |msg| {
+                            msg.header()
+                                .sender()
+                                .map(|sender| Wake::ItemSignal(sender.to_string()))
+                        },
+                    );
+
+                    // Fast retries cover items that export their object just
+                    // after registering; the 5s fallback catches updates from
+                    // items that do not emit change signals.
+                    let mut retries: Vec<(Instant, TrackedItem, u8)> = Vec::new();
+                    let mut last_poll = Instant::now();
                     loop {
-                        std::thread::sleep(Duration::from_millis(1000));
-                        tick = tick.wrapping_add(1);
-                        let services = shared_thread.items.lock().unwrap().clone();
-                        if tick % 4 == 0 {
-                            for service in &services {
-                                if !bus_alive(&conn, service) {
-                                    shared_thread.unregister(service);
-                                    let _ = tx_thread.send(AppEvent::Tray(TrayEvent::Remove(
-                                        service.clone(),
-                                    )));
-                                    continue;
+                        let now = Instant::now();
+                        let next_poll = last_poll + Duration::from_secs(5);
+                        let next_retry = retries.iter().map(|(at, _, _)| *at).min();
+                        let deadline = next_retry.map_or(next_poll, |r| r.min(next_poll));
+                        let timeout = deadline.saturating_duration_since(now);
+                        match wake_rx.recv_timeout(timeout) {
+                            Ok(Wake::Registered(bus)) => {
+                                if let Some(item) = shared_thread
+                                    .items_snapshot()
+                                    .into_iter()
+                                    .find(|item| item.bus == bus)
+                                {
+                                    if !fetch_item(&conn, &item, &tx_thread) {
+                                        retries.push((
+                                            Instant::now() + Duration::from_millis(80),
+                                            item,
+                                            1,
+                                        ));
+                                    }
                                 }
-                                fetch_item(&conn, service, &tx_thread);
+                            }
+                            Ok(Wake::ItemSignal(owner)) => {
+                                for item in shared_thread.items_matching_owner(&owner) {
+                                    let _ = fetch_item(&conn, &item, &tx_thread);
+                                }
+                            }
+                            Ok(Wake::OwnerGone(name)) => {
+                                let removed = shared_thread
+                                    .remove_where(|item| item.bus == name || item.owner == name);
+                                for item in removed {
+                                    let _ = tx_thread
+                                        .send(AppEvent::Tray(TrayEvent::Remove(item.bus)));
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                        let now = Instant::now();
+                        if now >= last_poll + Duration::from_secs(5) {
+                            last_poll = now;
+                            for item in shared_thread.items_snapshot() {
+                                if !bus_alive(&conn, &item.bus) {
+                                    let removed = shared_thread.remove_where(|tracked| {
+                                        tracked.bus == item.bus && tracked.path == item.path
+                                    });
+                                    for item in removed {
+                                        let _ = tx_thread
+                                            .send(AppEvent::Tray(TrayEvent::Remove(item.bus)));
+                                    }
+                                } else {
+                                    let _ = fetch_item(&conn, &item, &tx_thread);
+                                }
+                            }
+                        }
+                        let mut i = 0;
+                        while i < retries.len() {
+                            if retries[i].0 <= now {
+                                let (_, item, attempt) = retries.swap_remove(i);
+                                if !fetch_item(&conn, &item, &tx_thread) && attempt < 3 {
+                                    let delay = 80u64 << attempt;
+                                    retries.push((
+                                        now + Duration::from_millis(delay),
+                                        item,
+                                        attempt + 1,
+                                    ));
+                                }
+                            } else {
+                                i += 1;
                             }
                         }
                     }
@@ -221,6 +413,41 @@ pub fn start(tx: Sender<AppEvent>) {
             }
         })
         .ok();
+}
+
+fn spawn_signal_listener<F>(
+    conn: Connection,
+    wake_tx: std::sync::mpsc::Sender<Wake>,
+    rule: zbus::Result<zbus::MatchRule<'static>>,
+    thread_name: &'static str,
+    map: F,
+) where
+    F: Fn(&zbus::Message) -> Option<Wake> + Send + 'static,
+{
+    let rule = match rule {
+        Ok(rule) => rule,
+        Err(err) => {
+            crate::notifications::log(&format!("tray {thread_name} rule: {err}"));
+            return;
+        }
+    };
+    let _ = std::thread::Builder::new()
+        .name(thread_name.into())
+        .spawn(move || {
+            let Ok(iter) =
+                zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(256))
+            else {
+                return;
+            };
+            for msg in iter {
+                let Ok(msg) = msg else { break };
+                if let Some(event) = map(&msg) {
+                    if wake_tx.send(event).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
 }
 
 fn bus_alive(conn: &Connection, service: &str) -> bool {
@@ -239,30 +466,21 @@ fn bus_alive(conn: &Connection, service: &str) -> bool {
     .unwrap_or(false)
 }
 
-fn item_target(service: &str) -> (String, String) {
-    if service.starts_with('/') {
-        (String::new(), service.to_string())
-    } else {
-        (service.to_string(), "/StatusNotifierItem".to_string())
-    }
-}
-
-fn fetch_item(conn: &Connection, service: &str, tx: &Sender<AppEvent>) {
-    let (bus, path) = item_target(service);
-    if bus.is_empty() {
-        return;
+fn fetch_item(conn: &Connection, tracked: &TrackedItem, tx: &Sender<AppEvent>) -> bool {
+    if tracked.bus.is_empty() {
+        return false;
     }
     let Ok(reply) = conn.call_method(
-        Some(bus.as_str()),
-        path.as_str(),
+        Some(tracked.bus.as_str()),
+        tracked.path.as_str(),
         Some("org.freedesktop.DBus.Properties"),
         "GetAll",
         &("org.kde.StatusNotifierItem",),
     ) else {
-        return;
+        return false;
     };
     let Ok(props) = reply.body().deserialize::<HashMap<String, OwnedValue>>() else {
-        return;
+        return false;
     };
     let get_string = |key: &str| {
         props
@@ -301,8 +519,8 @@ fn fetch_item(conn: &Connection, service: &str, tx: &Sender<AppEvent>) {
         .and_then(|v| v.downcast_ref::<bool>().ok())
         .unwrap_or(false);
     let item = TrayItem {
-        service: bus,
-        path,
+        service: tracked.bus.clone(),
+        path: tracked.path.clone(),
         id,
         title,
         icon_name,
@@ -311,6 +529,7 @@ fn fetch_item(conn: &Connection, service: &str, tx: &Sender<AppEvent>) {
         is_menu,
     };
     let _ = tx.send(AppEvent::Tray(TrayEvent::Upsert(item)));
+    true
 }
 
 pub fn activate(item: &TrayItem, x: i32, y: i32) {
