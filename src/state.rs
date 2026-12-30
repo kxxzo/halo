@@ -270,11 +270,11 @@ pub struct SpringConfig {
 }
 
 pub const ISLAND_SPRING: SpringConfig = SpringConfig {
-    damping: 0.8,
+    damping: 1.0,
     stiffness: 380.0,
 };
 pub const SELECTION_SPRING: SpringConfig = SpringConfig {
-    damping: 0.6,
+    damping: 1.0,
     stiffness: 800.0,
 };
 pub const OPACITY_SPRING: SpringConfig = SpringConfig {
@@ -283,13 +283,13 @@ pub const OPACITY_SPRING: SpringConfig = SpringConfig {
 };
 /// Media artwork card <-> avatar morph, tuned to settle in roughly 300-350 ms.
 pub const MEDIA_MORPH_SPRING: SpringConfig = SpringConfig {
-    damping: 0.9,
+    damping: 1.0,
     stiffness: 600.0,
 };
 /// Launcher list scrolling needs to keep up with 25 Hz key repeat while still
 /// easing between rows, so it is stiffer than the selection highlight.
 pub const SCROLL_SPRING: SpringConfig = SpringConfig {
-    damping: 0.85,
+    damping: 1.0,
     stiffness: 2400.0,
 };
 /// Wallpaper carousel slide between centered cards. Critically damped so
@@ -365,12 +365,25 @@ impl Spring {
             self.jump(target);
             return;
         }
-        let (value, velocity) = self.eval(now);
+        let (value, mut velocity) = self.eval(now);
         self.value = value;
-        self.velocity = velocity;
         self.time = now;
         self.target = target;
         self.stiffness_scale = spring_distance_scale((target - value).abs());
+        // At critical damping, a retarget can inherit more velocity than the
+        // new target can absorb without crossing it. Cap the incoming speed
+        // at the critical rate so retargets never rebound past the target.
+        if (self.config.damping - 1.0).abs() < 1e-4 {
+            let omega = (self.config.stiffness * self.stiffness_scale).sqrt();
+            let x0 = value - target;
+            let limit = -omega * x0;
+            if x0 < 0.0 {
+                velocity = velocity.min(limit);
+            } else if x0 > 0.0 {
+                velocity = velocity.max(limit);
+            }
+        }
+        self.velocity = velocity;
         self.delay_until = if delay > 0.0 {
             Some(now + Duration::from_secs_f32(delay))
         } else {
@@ -4574,13 +4587,77 @@ mod tests {
     }
 
     #[test]
-    fn spring_configs_match_animation_groups() {
-        assert_eq!(ISLAND_SPRING.damping, 0.8);
+    fn spring_configs_are_critically_damped() {
+        assert_eq!(ISLAND_SPRING.damping, 1.0);
         assert_eq!(ISLAND_SPRING.stiffness, 380.0);
-        assert_eq!(SELECTION_SPRING.damping, 0.6);
+        assert_eq!(SELECTION_SPRING.damping, 1.0);
         assert_eq!(SELECTION_SPRING.stiffness, 800.0);
         assert_eq!(OPACITY_SPRING.damping, 1.0);
         assert_eq!(OPACITY_SPRING.stiffness, 1600.0);
+        assert_eq!(MEDIA_MORPH_SPRING.damping, 1.0);
+        assert_eq!(MEDIA_MORPH_SPRING.stiffness, 600.0);
+        assert_eq!(SCROLL_SPRING.damping, 1.0);
+        assert_eq!(SCROLL_SPRING.stiffness, 2400.0);
+        assert_eq!(CAROUSEL_SPRING.damping, 1.0);
+        assert_eq!(CAROUSEL_SPRING.stiffness, 1700.0);
+    }
+
+    #[test]
+    fn every_spring_settles_without_overshoot_or_rebound() {
+        let configs = [
+            ISLAND_SPRING,
+            SELECTION_SPRING,
+            OPACITY_SPRING,
+            MEDIA_MORPH_SPRING,
+            SCROLL_SPRING,
+            CAROUSEL_SPRING,
+        ];
+        let now = Instant::now();
+        for config in configs {
+            let mut spring = Spring::new(config, 0.0);
+            spring.set(100.0, 0.24, now);
+            let mut previous = 0.0;
+            for ms in (0..=600).step_by(4) {
+                let value = spring.value(now + Duration::from_millis(ms));
+                assert!(
+                    value <= 100.0001,
+                    "overshot to {value} at {ms}ms for {config:?}"
+                );
+                assert!(
+                    value >= previous - 0.0001,
+                    "rebounded from {previous} to {value} at {ms}ms for {config:?}"
+                );
+                previous = value;
+            }
+            assert!(!spring.active(now + Duration::from_millis(600)));
+        }
+    }
+
+    #[test]
+    fn retargeting_velocity_never_rebounds_past_target() {
+        let now = Instant::now();
+        let mut spring = Spring::new(ISLAND_SPRING, 0.0);
+        spring.set(100.0, 0.24, now);
+        let reverse_at = now + Duration::from_millis(40);
+        let value_at_reverse = spring.value(reverse_at);
+        // Retarget just ahead while the spring is moving fast; the inherited
+        // velocity must be capped so it eases in without crossing the target.
+        let new_target = value_at_reverse + 5.0;
+        spring.set(new_target, 0.24, reverse_at);
+        let mut previous = value_at_reverse;
+        for ms in 0..=400 {
+            let value = spring.value(reverse_at + Duration::from_millis(ms));
+            assert!(
+                value <= new_target + 0.0001,
+                "overshot target to {value} at {ms}ms"
+            );
+            assert!(
+                value >= previous - 0.0001,
+                "rebounded from {previous} to {value} at {ms}ms"
+            );
+            previous = value;
+        }
+        assert!(!spring.active(reverse_at + Duration::from_millis(400)));
     }
 
     #[test]
