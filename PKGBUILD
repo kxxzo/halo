@@ -2,11 +2,11 @@
 
 pkgname=halo
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc="Native SCTK + tiny-skia desktop island for Hyprland"
 arch=('x86_64')
 license=('MIT')
-depends=('gcc-libs' 'glibc' 'libxkbcommon' 'wayland')
+depends=('glibc' 'libgcc' 'libxkbcommon' 'wayland')
 makedepends=('cargo')
 options=('!debug')
 optdepends=(
