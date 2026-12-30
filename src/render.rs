@@ -682,22 +682,25 @@ impl<'a> Painter<'a> {
 
         if let Some((rect, date)) = &layout.date {
             let r = *rect;
-            let alpha = layout.date_alpha.clamp(0.0, 1.0);
-            if r.w > 0.5 && alpha > 0.001 {
+            if r.w > 0.5 {
                 let lh = self.fonts.line_height(DATE_PX, true);
                 let top = r.y + (r.h - lh) / 2.0;
-                // Draw the whole date rather than clipping it to the tweening
-                // slot. It only fades in once the slot fits it; while fading
-                // out on collapse the full string stays right-aligned against
-                // the clock until it disappears.
-                self.text_right(
-                    date,
-                    r.right(),
-                    top,
-                    DATE_PX,
-                    theme.on_surface_variant.scale_alpha(alpha),
-                    true,
-                );
+                // Clip the date to its expanding slot and anchor it to the
+                // slot's left edge, so the string slides out from beside the
+                // time instead of fading in at its final position.
+                if let Some(clip) = self.clip_to(r) {
+                    let saved = self.clip;
+                    self.set_clip(Some(clip));
+                    self.text(
+                        date,
+                        r.x,
+                        top,
+                        DATE_PX,
+                        theme.on_surface_variant,
+                        true,
+                    );
+                    self.set_clip(saved);
+                }
             }
         }
         let (x, top, time) = &layout.time;

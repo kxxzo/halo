@@ -546,8 +546,6 @@ pub struct Anims {
     /// Gap between the date slot and the time, collapsing together with the
     /// slot so the labels never touch.
     pub date_gap: Spring,
-    /// Fade for the date text. Only rises once the slot fits the whole date.
-    pub date_alpha: Spring,
     pub workspaces: Spring,
     /// Per-item width (active indicator pill width when focused, compact width
     /// otherwise).
@@ -585,7 +583,6 @@ impl Anims {
             height: Spring::island(0.0),
             date: Spring::island(0.0),
             date_gap: Spring::island(0.0),
-            date_alpha: Spring::opacity(0.0),
             workspaces: Spring::selection(0.0),
             ws_widths: [Spring::selection(WS_WIDTH_IDLE); 5],
             ws_active: [Spring::selection(0.0); 5],
@@ -616,7 +613,6 @@ impl Anims {
         self.height.step(now);
         self.date.step(now);
         self.date_gap.step(now);
-        self.date_alpha.step(now);
         self.workspaces.step(now);
         for t in self.ws_widths.iter_mut() {
             t.step(now);
@@ -647,7 +643,6 @@ impl Anims {
             || self.height.active(now)
             || self.date.active(now)
             || self.date_gap.active(now)
-            || self.date_alpha.active(now)
             || self.workspaces.active(now)
             || self.ws_widths.iter().any(|t| t.active(now))
             || self.ws_active.iter().any(|t| t.active(now))
@@ -863,7 +858,6 @@ pub struct Layout {
     pub workspaces: Vec<(Rect, i32, f32)>,
     pub workspace_focus: f32,
     pub date: Option<(Rect, String)>,
-    pub date_alpha: f32,
     pub time: (f32, f32, String),
     pub tray: Vec<(Rect, usize)>,
     pub tray_icons: Vec<Option<Arc<DecodedImage>>>,
@@ -2342,15 +2336,6 @@ impl Shell {
         self.anims
             .date_gap
             .set(if wide { 8.0 } else { 0.0 }, self.motion(220.0), now);
-        // Only show the date once its slot actually has room for the whole
-        // string; on collapse the text fades out quickly so it is never seen
-        // clipped by the shrinking slot or colliding with the workspace dots.
-        let date_room = wide && date_w > 0.0 && self.anims.date.value(now) >= date_w - 0.5;
-        self.anims.date_alpha.set(
-            if date_room { 1.0 } else { 0.0 },
-            self.motion(if date_room { 100.0 } else { 50.0 }),
-            now,
-        );
         // Workspace shapes leave early on collapse instead of lingering over
         // the clock as the pill narrows.
         let ws_target = if self.expanded() { 1.0 } else { 0.0 };
@@ -2558,14 +2543,12 @@ impl Shell {
         let (time, date) = self.clock_string();
         let time_w = self.fonts.measure(&time, CLOCK_PX, true);
         let date_w = self.anims.date.value(now);
-        let date_alpha = self.anims.date_alpha.value(now).clamp(0.0, 1.0);
-        layout.date_alpha = date_alpha;
         let spacing = self.anims.date_gap.value(now);
         let total = date_w + spacing + time_w;
         let start = bar.x + (w - total) / 2.0;
         let line = self.fonts.line_height(CLOCK_PX, true);
         let top = bar.y + (self.bar_height() - line) / 2.0;
-        if date_w > 0.5 && date_alpha > 0.001 {
+        if date_w > 0.5 {
             layout.date = Some((Rect::new(start, top, date_w, line), date));
         }
         layout.time = (start + date_w + spacing, top, time);
