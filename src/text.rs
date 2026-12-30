@@ -38,9 +38,6 @@ pub struct FontSet {
     /// renderer to the island bounds so panel content cannot spill out while
     /// the pill animates.
     pub clip: Clip,
-    /// When true, use quarter-pixel glyph phases so moving text slides
-    /// smoothly. When false, snap text to whole pixels for crisp static text.
-    pub subpixel: bool,
 }
 
 fn fc_match(pattern: &str) -> Option<PathBuf> {
@@ -235,7 +232,6 @@ impl FontSet {
             },
             emoji_cache: HashMap::new(),
             clip: None,
-            subpixel: false,
         }
     }
 
@@ -450,46 +446,31 @@ impl FontSet {
                 continue;
             }
             let raw = self.glyph_cache(c, px, bold, 0, 0);
+            // Always rasterize at a quarter-pixel phase. This is the same
+            // path for still and moving text, so glyph shapes never pop when
+            // an animation starts or stops. The phase is applied to the
+            // outline directly (no bitmap resampling), keeping glyph edges
+            // as crisp as a pixel-aligned bitmap.
             let gx = pen + raw.metrics.xmin as f32;
             let gy = baseline - (raw.metrics.ymin + raw.metrics.height as i32) as f32;
-            if self.subpixel {
-                // Moving text: render quarter-pixel phases directly from the
-                // outline so it slides smoothly without bilinear blur.
-                let (gxi, qx) = quantize_subpixel(gx);
-                let (gyi, qy) = quantize_subpixel(gy);
-                let glyph = if qx == 0 && qy == 0 {
-                    raw.clone()
-                } else {
-                    self.glyph_cache(c, px, bold, qx, qy)
-                };
-                blend_mask(
-                    pixmap,
-                    &glyph.bitmap,
-                    glyph.width,
-                    glyph.height,
-                    gxi as f32,
-                    gyi as f32,
-                    color,
-                    i32::MAX,
-                    self.clip,
-                );
+            let (gxi, qx) = quantize_subpixel(gx);
+            let (gyi, qy) = quantize_subpixel(gy);
+            let glyph = if qx == 0 && qy == 0 {
+                raw.clone()
             } else {
-                // Stationary text: snap to the pixel grid for maximum
-                // sharpness, matching terminal rasterization.
-                let gxi = gx.round() as i32;
-                let gyi = gy.round() as i32;
-                blend_mask(
-                    pixmap,
-                    &raw.bitmap,
-                    raw.width,
-                    raw.height,
-                    gxi as f32,
-                    gyi as f32,
-                    color,
-                    i32::MAX,
-                    self.clip,
-                );
-            }
+                self.glyph_cache(c, px, bold, qx, qy)
+            };
+            blend_mask(
+                pixmap,
+                &glyph.bitmap,
+                glyph.width,
+                glyph.height,
+                gxi as f32,
+                gyi as f32,
+                color,
+                i32::MAX,
+                self.clip,
+            );
             pen += raw.metrics.advance_width;
         }
     }
@@ -546,40 +527,24 @@ impl FontSet {
             if m.width > 0 && m.height > 0 {
                 let x = dx + pen + m.xmin as f32;
                 let y = baseline - (m.ymin + m.height as i32) as f32;
-                if self.subpixel {
-                    let (xi, qx) = quantize_subpixel(x);
-                    let (yi, qy) = quantize_subpixel(y);
-                    let g = if qx == 0 && qy == 0 {
-                        glyph.clone()
-                    } else {
-                        self.glyph_cache(c, px, bold, qx, qy)
-                    };
-                    blend_mask(
-                        pixmap,
-                        &g.bitmap,
-                        g.width,
-                        g.height,
-                        xi as f32,
-                        yi as f32,
-                        color,
-                        i32::MAX,
-                        clip,
-                    );
+                let (xi, qx) = quantize_subpixel(x);
+                let (yi, qy) = quantize_subpixel(y);
+                let g = if qx == 0 && qy == 0 {
+                    glyph.clone()
                 } else {
-                    let xi = x.round() as i32;
-                    let yi = y.round() as i32;
-                    blend_mask(
-                        pixmap,
-                        &glyph.bitmap,
-                        glyph.width,
-                        glyph.height,
-                        xi as f32,
-                        yi as f32,
-                        color,
-                        i32::MAX,
-                        clip,
-                    );
-                }
+                    self.glyph_cache(c, px, bold, qx, qy)
+                };
+                blend_mask(
+                    pixmap,
+                    &g.bitmap,
+                    g.width,
+                    g.height,
+                    xi as f32,
+                    yi as f32,
+                    color,
+                    i32::MAX,
+                    clip,
+                );
                 drawn = true;
             }
             pen = advance;
@@ -847,5 +812,28 @@ fn blend_mask(
             data[di + 2] = ((cb * a8 + data[di + 2] as u32 * inv + 127) / 255) as u8;
             data[di + 3] = ((a8 * 255 + data[di + 3] as u32 * inv + 127) / 255) as u8;
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::quantize_subpixel;
+
+    #[test]
+    fn quantize_subpixel_rounds_to_quarter_pixels() {
+        assert_eq!(quantize_subpixel(10.0), (10, 0));
+        assert_eq!(quantize_subpixel(10.1), (10, 0));
+        assert_eq!(quantize_subpixel(10.2), (10, 1));
+        assert_eq!(quantize_subpixel(10.5), (10, 2));
+        assert_eq!(quantize_subpixel(10.8), (10, 3));
+        assert_eq!(quantize_subpixel(10.9), (11, 0));
+    }
+
+    #[test]
+    fn quantize_subpixel_handles_negative_positions() {
+        assert_eq!(quantize_subpixel(-0.4), (-1, 2));
+        assert_eq!(quantize_subpixel(-1.2), (-2, 3));
+        assert_eq!(quantize_subpixel(-1.9), (-2, 0));
     }
 }

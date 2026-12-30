@@ -203,7 +203,6 @@ pub fn draw(shell: &mut Shell, layout: &Layout, full: &mut PixmapMut, damage: Bo
     // launcher/notification content spills out below a shrinking island.
     let clip = (pill.x, pill.y, pill.x + pill.w, pill.y + pill.h);
     shell.fonts.clip = Some(clip);
-    shell.fonts.subpixel = layout.text_subpixel;
     {
         let fw = full.width();
         let fh = full.height();
