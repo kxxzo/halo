@@ -58,7 +58,7 @@ pub enum EntryKind {
     MenuClipboard,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub kind: EntryKind,
     pub name: String,
@@ -81,7 +81,10 @@ pub struct Frecency {
 pub struct EmojiEntry {
     pub emoji: String,
     pub name: String,
-    pub keywords: String,
+    /// Precomputed ASCII-lowercased fields so each keystroke does not
+    /// rebuild/lowercase the whole emoji table.
+    name_lower: String,
+    search_lower: String,
 }
 
 /// Clipboard history entry. `copied_at` is Unix milliseconds; legacy entries
@@ -188,6 +191,9 @@ pub struct Launcher {
     anchor: Option<usize>,
     pub mode: Mode,
     pub results: Vec<Entry>,
+    /// Bumped whenever the result list actually changes, so layout can detect
+    /// content transitions in O(1) instead of hashing every row each frame.
+    pub results_rev: u64,
     pub selected: usize,
     pub scroll: f32,
     pub calc_value: String,
@@ -214,6 +220,7 @@ impl Launcher {
             anchor: None,
             mode: Mode::Normal,
             results: Vec::new(),
+            results_rev: 0,
             selected: 0,
             scroll: 0.0,
             calc_value: String::new(),
@@ -235,6 +242,29 @@ impl Launcher {
         self.loaded = true;
         self.apps = scan_apps();
         self.frecency = load_frecency();
+    }
+
+    /// Install the app list/frecency scanned on a background thread at
+    /// startup. Returns true if this was the first load (caller refreshes).
+    pub fn install_apps(
+        &mut self,
+        apps: Vec<AppEntry>,
+        frecency: HashMap<String, Frecency>,
+    ) -> bool {
+        if self.loaded {
+            return false;
+        }
+        self.apps = apps;
+        self.frecency = frecency;
+        self.loaded = true;
+        true
+    }
+
+    fn set_results(&mut self, results: Vec<Entry>) {
+        if self.results != results {
+            self.results = results;
+            self.results_rev = self.results_rev.wrapping_add(1);
+        }
     }
 
     fn ensure_clipboard_loaded(&mut self) {
@@ -900,7 +930,10 @@ impl Launcher {
                 // visible, marked stale, instead of dropping the answer.
                 self.calc_valid = false;
             }
-            self.results.clear();
+            if !self.results.is_empty() {
+                self.results.clear();
+                self.results_rev = self.results_rev.wrapping_add(1);
+            }
             self.selected = 0;
             self.scroll = 0.0;
             return;
@@ -908,7 +941,7 @@ impl Launcher {
         if self.mode != Mode::Normal {
             let query = self.query.clone();
             let results = self.builtin_results(&query);
-            self.results = results;
+            self.set_results(results);
             self.selected = self.selected.min(self.results.len().saturating_sub(1));
             if self.results.is_empty() {
                 self.selected = 0;
@@ -918,20 +951,20 @@ impl Launcher {
         }
 
         let lower = self.query.trim().to_ascii_lowercase();
-        let parts: Vec<&str> = lower.split_whitespace().filter(|p| !p.is_empty()).collect();
-        let excluded: Vec<&str> = parts
-            .iter()
-            .filter(|p| p.starts_with('!') && p.len() >= 4)
-            .map(|p| &p[1..])
-            .collect();
-        let query = parts
-            .iter()
-            .filter(|p| !(p.starts_with('!') && p.len() >= 4))
-            .copied()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let mut query = String::new();
+        let mut excluded: Vec<&str> = Vec::new();
+        for part in lower.split_whitespace() {
+            if part.starts_with('!') && part.len() >= 4 {
+                excluded.push(&part[1..]);
+            } else {
+                if !query.is_empty() {
+                    query.push(' ');
+                }
+                query.push_str(part);
+            }
+        }
 
-        let mut scored: Vec<(f64, String, usize)> = Vec::new();
+        let mut scored: Vec<(f64, usize)> = Vec::with_capacity(self.apps.len());
         for (idx, app) in self.apps.iter().enumerate() {
             if excluded.iter().any(|term| {
                 app.name_lower.contains(term) || app.generic_lower.contains(term)
@@ -964,17 +997,17 @@ impl Launcher {
                 } else {
                     (bonus * 0.6).round()
                 };
-                scored.push((score, app.name.clone(), idx));
+                scored.push((score, idx));
             }
         }
         scored.sort_by(|a, b| {
             b.0.partial_cmp(&a.0)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| self.apps[a.1].name.cmp(&self.apps[b.1].name))
         });
-        self.results = scored
+        let results = scored
             .into_iter()
-            .map(|(_, _, idx)| {
+            .map(|(_, idx)| {
                 let app = &self.apps[idx];
                 Entry {
                     kind: EntryKind::App,
@@ -988,6 +1021,7 @@ impl Launcher {
                 }
             })
             .collect();
+        self.set_results(results);
         self.selected = 0;
         self.scroll = 0.0;
     }
@@ -1175,26 +1209,22 @@ fn builtin_commands() -> Vec<Entry> {
 }
 
 fn emoji_results(data: &[EmojiEntry], raw: &str) -> Vec<Entry> {
-    let tokens: Vec<String> = raw
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .map(|s| s.to_string())
-        .collect();
-    let mut scored: Vec<(f64, usize)> = Vec::new();
+    let lower = raw.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    let mut scored: Vec<(f64, usize)> = Vec::with_capacity(data.len());
     for (index, item) in data.iter().enumerate() {
         let mut score = 1.0;
         if !tokens.is_empty() {
-            let name = item.name.to_ascii_lowercase();
-            let haystack = format!("{name} {}", item.keywords.to_ascii_lowercase());
-            if tokens.iter().all(|t| haystack.contains(t)) {
-                if name.starts_with(&tokens[0]) {
+            let name = item.name_lower.as_str();
+            if tokens.iter().all(|t| item.search_lower.contains(t)) {
+                if name.starts_with(tokens[0]) {
                     score = 3.0;
-                } else if name.contains(&tokens[0]) {
+                } else if name.contains(tokens[0]) {
                     score = 2.0;
                 }
             } else if tokens.len() == 1
                 && tokens[0].chars().count() >= 3
-                && fuzzy_score(&tokens[0], &name) > 0.0
+                && fuzzy_score(tokens[0], name) > 0.0
             {
                 score = 0.5;
             } else {
@@ -1227,11 +1257,8 @@ fn emoji_results(data: &[EmojiEntry], raw: &str) -> Vec<Entry> {
 }
 
 fn clipboard_results(data: &[ClipboardItem], raw: &str) -> Vec<Entry> {
-    let tokens: Vec<String> = raw
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .map(|s| s.to_string())
-        .collect();
+    let lower = raw.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
     data.iter()
         .enumerate()
         .filter_map(|(index, item)| match item {
@@ -1522,7 +1549,7 @@ fn frecency_path() -> PathBuf {
     crate::config::state_dir().join("launcher-frecency.json")
 }
 
-fn load_frecency() -> HashMap<String, Frecency> {
+pub fn load_frecency() -> HashMap<String, Frecency> {
     crate::config::read_regular_text(&frecency_path(), 4 * 1024 * 1024)
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
@@ -1595,7 +1622,7 @@ fn desktop_roots() -> Vec<PathBuf> {
     roots
 }
 
-fn scan_apps() -> Vec<AppEntry> {
+pub fn scan_apps() -> Vec<AppEntry> {
     let mut entries = Vec::new();
     for root in desktop_roots() {
         walk_desktop(&root, &mut entries, 0);
@@ -1807,10 +1834,15 @@ fn load_emoji() -> Vec<EmojiEntry> {
             }
             if let Ok(parts) = serde_json::from_str::<Vec<String>>(line) {
                 if parts.len() >= 2 {
+                    let name_lower = parts[1].to_ascii_lowercase();
+                    let keywords = parts.get(2).cloned().unwrap_or_default();
+                    let search_lower =
+                        format!("{name_lower} {}", keywords.to_ascii_lowercase());
                     entries.push(EmojiEntry {
                         emoji: parts[0].clone(),
                         name: parts[1].clone(),
-                        keywords: parts.get(2).cloned().unwrap_or_default(),
+                        name_lower,
+                        search_lower,
                     });
                 }
             }
@@ -1835,10 +1867,13 @@ fn load_emoji() -> Vec<EmojiEntry> {
             ("🌙", "Moon", "night"),
             ("⭐", "Star", "favorite"),
         ] {
+            let name_lower = name.to_ascii_lowercase();
+            let search_lower = format!("{name_lower} {}", keywords.to_ascii_lowercase());
             entries.push(EmojiEntry {
                 emoji: emoji.into(),
                 name: name.into(),
-                keywords: keywords.into(),
+                name_lower,
+                search_lower,
             });
         }
     }
@@ -1848,37 +1883,44 @@ fn load_emoji() -> Vec<EmojiEntry> {
 // ---- fuzzy -----------------------------------------------------------------
 
 pub fn fuzzy_score(query: &str, target: &str) -> f64 {
-    let needle: String = query.chars().filter(|c| !c.is_whitespace()).collect();
-    if needle.is_empty() {
-        return 0.0;
-    }
-    let bytes: Vec<char> = target.chars().collect();
+    let mut needle_len = 0usize;
+    let target_len = target.chars().count();
     let mut raw = 0.0;
     let mut from = 0usize;
     let mut prev: i32 = -2;
-    for ch in needle.chars() {
+    for ch in query.chars().filter(|c| !c.is_whitespace()) {
+        needle_len += 1;
         let mut found = None;
-        for i in from..bytes.len() {
-            if bytes[i] == ch {
-                found = Some(i);
+        let mut before = if from > 0 {
+            target.chars().nth(from - 1)
+        } else {
+            None
+        };
+        for (i, c) in target.chars().enumerate().skip(from) {
+            if c == ch {
+                found = Some((i, before));
                 break;
             }
+            before = Some(c);
         }
-        let Some(at) = found else {
+        let Some((at, before)) = found else {
             return 0.0;
         };
         let mut gain = 1.0;
         if at as i32 == prev + 1 {
             gain += 3.0;
         }
-        if at == 0 || " -_.".contains(bytes[at - 1]) {
+        if at == 0 || matches!(before, Some(' ' | '-' | '_' | '.')) {
             gain += 4.0;
         }
         raw += gain;
         prev = at as i32;
         from = at + 1;
     }
-    let penalty = bytes.len() as f64 - needle.chars().count() as f64;
+    if needle_len == 0 {
+        return 0.0;
+    }
+    let penalty = target_len as f64 - needle_len as f64;
     (20.0 + raw * 6.0 - penalty).clamp(1.0, 250.0)
 }
 
@@ -1887,6 +1929,32 @@ fn edit_distance(a: &[char], b: &[char]) -> usize {
     let n = b.len();
     if m.abs_diff(n) > 2 {
         return 3;
+    }
+    // Small stack DP (three rows keep the transposition row available).
+    // Desktop app/emoji words are far below this; longer strings fall back.
+    const MAX: usize = 96;
+    if n < MAX {
+        let mut d = [[0u32; MAX]; 3];
+        for (i, cell) in d[0][..=n].iter_mut().enumerate() {
+            *cell = i as u32;
+        }
+        for i in 1..=m {
+            let cur = i % 3;
+            let prev = (i + 2) % 3;
+            let prev2 = (i + 1) % 3;
+            d[cur][0] = i as u32;
+            for j in 1..=n {
+                let cost = u32::from(a[i - 1] != b[j - 1]);
+                let mut value = (d[prev][j] + 1)
+                    .min(d[cur][j - 1] + 1)
+                    .min(d[prev][j - 1] + cost);
+                if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                    value = value.min(d[prev2][j - 2] + 1);
+                }
+                d[cur][j] = value;
+            }
+        }
+        return d[m % 3][n] as usize;
     }
     let mut d = vec![vec![0usize; n + 1]; m + 1];
     for (i, row) in d.iter_mut().enumerate() {
@@ -1910,25 +1978,44 @@ fn edit_distance(a: &[char], b: &[char]) -> usize {
     d[m][n]
 }
 
+fn edit_distance_prefix(a: &[char], word: &str, len: usize) -> usize {
+    const MAX: usize = 96;
+    if len <= MAX {
+        let mut buf = ['\0'; MAX];
+        let mut n = 0usize;
+        for c in word.chars().take(len) {
+            buf[n] = c;
+            n += 1;
+        }
+        edit_distance(a, &buf[..n])
+    } else {
+        let owned: Vec<char> = word.chars().take(len).collect();
+        edit_distance(a, &owned)
+    }
+}
+
 pub fn typo_score(query: &str, name: &str) -> f64 {
     let q: Vec<char> = query.chars().collect();
     if q.len() < 4 {
         return 0.0;
     }
     let max_dist = if q.len() >= 7 { 2 } else { 1 };
-    let mut words: Vec<Vec<char>> = vec![name.chars().collect()];
+    let min_len = q.len().saturating_sub(1);
+    let max_len = q.len() + 1;
+    let mut best = 3;
+    let mut check = |word: &str| {
+        let word_len = word.chars().count();
+        if word_len < min_len {
+            return;
+        }
+        for len in min_len..=max_len.min(word_len) {
+            best = best.min(edit_distance_prefix(&q, word, len));
+        }
+    };
+    check(name);
     for word in name.split([' ', '-', '_', '.']) {
         if !word.is_empty() {
-            words.push(word.chars().collect());
-        }
-    }
-    let mut best = 3;
-    for word in words {
-        for len in (q.len().saturating_sub(1))..=(q.len() + 1) {
-            if len > word.len() {
-                continue;
-            }
-            best = best.min(edit_distance(&q, &word[..len]));
+            check(word);
         }
     }
     if best <= max_dist {

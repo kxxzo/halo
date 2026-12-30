@@ -812,7 +812,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        TimeoutAction::ToDuration(Duration::from_millis(16))
+        // While a compositor frame callback is in flight it drives the next
+        // frame at display rate; this timer is only a stall watchdog. When
+        // idle, wake just for clock rollover or pending UI deadlines instead
+        // of polling at 60 Hz forever.
+        let delay = if !app.configured {
+            Duration::from_millis(250)
+        } else if app.frame_pending {
+            Duration::from_millis(100)
+        } else {
+            app.shell.next_poll_delay(Instant::now())
+        };
+        TimeoutAction::ToDuration(delay)
     })?;
 
     event_loop.run(None, &mut app, |_| {})?;

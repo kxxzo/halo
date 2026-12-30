@@ -123,7 +123,9 @@ struct HeroSprite {
 pub struct ImageStore {
     index: HashMap<String, PathBuf>,
     lookup: HashMap<String, Option<PathBuf>>,
-    cache: HashMap<(String, u32), Option<Arc<DecodedImage>>>,
+    /// target size -> image name -> decoded image (or a negative cache entry)
+    cache: HashMap<u32, HashMap<String, Option<Arc<DecodedImage>>>>,
+    cache_len: usize,
     indexed: bool,
     /// Last album-art sprite rendered at its exact displayed size, rounded
     /// corners and paused-state dim included. The media panel redraws the
@@ -143,6 +145,7 @@ impl ImageStore {
             index: HashMap::new(),
             lookup: HashMap::new(),
             cache: HashMap::new(),
+            cache_len: 0,
             indexed: false,
             hero_sprite: None,
             hero_pending: None,
@@ -154,62 +157,17 @@ impl ImageStore {
             return;
         }
         self.indexed = true;
-        self.build_index();
+        self.index = build_index();
     }
 
-    fn build_index(&mut self) {
-        let mut roots: Vec<PathBuf> = vec![
-            PathBuf::from("/usr/share/icons"),
-            PathBuf::from("/usr/local/share/icons"),
-            PathBuf::from("/usr/share/pixmaps"),
-            PathBuf::from("/var/lib/flatpak/exports/share/icons"),
-            PathBuf::from("/var/lib/snapd/desktop/icons"),
-        ];
-        if let Some(home) = std::env::var_os("HOME") {
-            let home = PathBuf::from(home);
-            roots.push(home.join(".local/share/icons"));
-            roots.push(home.join(".icons"));
-            roots.push(home.join(".local/share/flatpak/exports/share/icons"));
-        }
-        for root in roots {
-            self.walk(&root, 0);
-        }
-    }
-
-    fn walk(&mut self, dir: &Path, depth: usize) {
-        if depth > 8 {
+    /// Install the icon index built off the UI thread at startup. Ignored if
+    /// the synchronous fallback already built one.
+    pub fn install_index(&mut self, index: HashMap<String, PathBuf>) {
+        if self.indexed {
             return;
         }
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                self.walk(&path, depth + 1);
-                continue;
-            }
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase());
-            if !matches!(ext.as_deref(), Some("png") | Some("svg") | Some("webp")) {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if stem.contains("symbolic") {
-                continue;
-            }
-            let score = icon_score(&path);
-            match self.index.get(stem) {
-                Some(existing) if icon_score(existing) >= score => {}
-                _ => {
-                    self.index.insert(stem.to_string(), path);
-                }
-            }
-        }
+        self.index = index;
+        self.indexed = true;
     }
 
     pub fn resolve(&mut self, name: &str) -> Option<PathBuf> {
@@ -259,46 +217,67 @@ impl ImageStore {
         result
     }
 
+    fn cache_get(&self, name: &str, target: u32) -> Option<&Option<Arc<DecodedImage>>> {
+        self.cache
+            .get(&target.max(1))
+            .and_then(|by_name| by_name.get(name))
+    }
+
+    fn cache_put(&mut self, key: String, target: u32, value: Option<Arc<DecodedImage>>) {
+        if self.cache_len >= MAX_CACHE_ENTRIES {
+            self.cache.clear();
+            self.cache_len = 0;
+        }
+        let by_name = self.cache.entry(target.max(1)).or_default();
+        if by_name.insert(key, value).is_none() {
+            self.cache_len += 1;
+        }
+    }
+
     /// Only return an already cached image; never decode on the UI thread.
     pub fn cached_image(&self, name: &str, target: u32) -> Option<Arc<DecodedImage>> {
-        self.cache
-            .get(&(name.to_string(), target.max(1)))
-            .and_then(|entry| entry.clone())
+        self.cache_get(name, target).and_then(|entry| entry.clone())
     }
 
     pub fn has_cached(&self, name: &str, target: u32) -> bool {
         self.cached_image(name, target).is_some()
     }
 
-    /// Store an image decoded off the UI thread (wallpaper thumbnails) under
-    /// the same key `image()` uses, so later lookups are cache hits.
+    /// Whether this key already has a positive or negative cache entry.
+    pub fn is_known(&self, name: &str, target: u32) -> bool {
+        self.cache_get(name, target).is_some()
+    }
+
+    /// Store an image decoded off the UI thread under the same key `image()`
+    /// uses, so later lookups are cache hits.
+    pub fn insert_cached(&mut self, name: &str, target: u32, image: Option<Arc<DecodedImage>>) {
+        self.cache_put(name.to_string(), target, image);
+    }
+
     pub fn insert_thumbnail(&mut self, name: &str, target: u32, image: Arc<DecodedImage>) {
-        if self.cache.len() >= MAX_CACHE_ENTRIES {
-            self.cache.clear();
-        }
-        self.cache
-            .insert((name.to_string(), target.max(1)), Some(image));
+        self.insert_cached(name, target, Some(image));
     }
 
     pub fn image(&mut self, name: &str, target: u32) -> Option<Arc<DecodedImage>> {
         if name.is_empty() {
             return None;
         }
-        let key = (name.to_string(), target.max(1));
-        if let Some(cached) = self.cache.get(&key) {
+        if let Some(cached) = self.cache_get(name, target) {
             return cached.clone();
         }
         let path = self.resolve(name);
         let decoded = path.and_then(|p| load_image(&p, target));
         let decoded = decoded.map(Arc::new);
-        if self.cache.len() >= MAX_CACHE_ENTRIES {
-            self.cache.clear();
+        let large = decoded
+            .as_ref()
+            .is_some_and(|img| img.data.len() >= 256 * 1024);
+        self.cache_put(name.to_string(), target, decoded.clone());
+        // Large decodes (especially JPEG album art) temporarily allocate
+        // several full-resolution buffers; hand the freed pages straight back
+        // to the OS. Tiny icons are not worth a global malloc trim.
+        if large {
+            unsafe { libc::malloc_trim(0); }
         }
-        self.cache.insert(key, decoded.clone());
-        // Decoding (especially JPEG album art) temporarily allocates several
-        // full-resolution buffers; hand the freed pages straight back to the
-        // OS instead of letting glibc keep multi-MB free chunks in RSS.
-        unsafe { libc::malloc_trim(0); }
         decoded
     }
 
@@ -309,29 +288,19 @@ impl ImageStore {
         if path.is_empty() {
             return;
         }
-        let before = self.cache.len();
-        self.cache
-            .retain(|(p, target), _| p != path || *target <= keep_target);
-        if self.cache.len() != before {
+        let before = self.cache_len;
+        self.cache.retain(|target, by_name| {
+            if *target > keep_target {
+                by_name.remove(path);
+            }
+            !by_name.is_empty()
+        });
+        self.cache_len = self.cache.values().map(|m| m.len()).sum();
+        if self.cache_len != before {
             self.hero_sprite = None;
             self.hero_pending = None;
             unsafe { libc::malloc_trim(0); }
         }
-    }
-
-    /// Load an image by an absolute path (notification attachments, media art).
-    pub fn image_path(&mut self, path: &str, target: u32) -> Option<Arc<DecodedImage>> {
-        let key = (path.to_string(), target.max(1));
-        if let Some(cached) = self.cache.get(&key) {
-            return cached.clone();
-        }
-        let decoded = load_image(&PathBuf::from(path), target).map(Arc::new);
-        if self.cache.len() >= MAX_CACHE_ENTRIES {
-            self.cache.clear();
-        }
-        self.cache.insert(key, decoded.clone());
-        unsafe { libc::malloc_trim(0); }
-        decoded
     }
 
     /// Draw album-art style cover images through a one-entry sprite cache.
@@ -456,6 +425,66 @@ impl ImageStore {
     }
 }
 
+/// Build the icon-name -> best-file index. Called off the UI thread at
+/// startup so opening the launcher does not stall on walking /usr/share/icons.
+pub fn build_index() -> HashMap<String, PathBuf> {
+    let mut index = HashMap::new();
+    let mut roots: Vec<PathBuf> = vec![
+        PathBuf::from("/usr/share/icons"),
+        PathBuf::from("/usr/local/share/icons"),
+        PathBuf::from("/usr/share/pixmaps"),
+        PathBuf::from("/var/lib/flatpak/exports/share/icons"),
+        PathBuf::from("/var/lib/snapd/desktop/icons"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        roots.push(home.join(".local/share/icons"));
+        roots.push(home.join(".icons"));
+        roots.push(home.join(".local/share/flatpak/exports/share/icons"));
+    }
+    for root in roots {
+        walk_icon_dir(&root, 0, &mut index);
+    }
+    index
+}
+
+fn walk_icon_dir(dir: &Path, depth: usize, index: &mut HashMap<String, PathBuf>) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if is_dir {
+            walk_icon_dir(&path, depth + 1, index);
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if !matches!(ext.as_deref(), Some("png") | Some("svg") | Some("webp")) {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem.contains("symbolic") {
+            continue;
+        }
+        let score = icon_score(&path);
+        match index.get(stem) {
+            Some(existing) if icon_score(existing) >= score => {}
+            _ => {
+                index.insert(stem.to_string(), path);
+            }
+        }
+    }
+}
+
 fn icon_score(path: &Path) -> i32 {
     let p = path.to_string_lossy();
     let mut score = 0;
@@ -484,7 +513,7 @@ fn icon_score(path: &Path) -> i32 {
     score
 }
 
-fn load_image(path: &Path, target: u32) -> Option<DecodedImage> {
+pub(crate) fn load_image(path: &Path, target: u32) -> Option<DecodedImage> {
     let target = target.clamp(1, 2048);
     image_file_size(path, MAX_IMAGE_FILE_BYTES)?;
     if path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("svg")).unwrap_or(false) {

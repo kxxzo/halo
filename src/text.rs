@@ -92,13 +92,12 @@ fn mmap_font(path: &PathBuf) -> Option<MappedFont> {
     if len == 0 || len > isize::MAX as usize {
         return None;
     }
-    // Reserve a contiguous virtual range, then map the file one page at a
-    // time into it. A single large mapping lets the kernel's large-folio
-    // fault-around map 64 KB-2 MB per touched byte, so a 20 MB CJK/Nerd font
-    // quickly grew to 8+ MB RSS just from drawing a short title. Alternating
-    // MADV_DONTFORK keeps adjacent page VMAs from merging back into a large
-    // fault-around region; only the 4 KB pages actually read by the font
-    // parser become resident.
+    // Reserve one contiguous range, then map it in 64 KB chunks with
+    // alternating MADV_DONTFORK. Tiny 4 KB chunks created ~5000 VMAs and
+    // ~10k syscalls per font (~20 ms each at startup); one giant mapping let
+    // the kernel's fault-around pull megabytes of unused glyph data into RSS.
+    // 64 KB matches the kernel's maximum fault-around window, so each touched
+    // table faults in at most one chunk while mapping stays cheap.
     let base = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -112,7 +111,7 @@ fn mmap_font(path: &PathBuf) -> Option<MappedFont> {
     if base == libc::MAP_FAILED {
         return None;
     }
-    let chunk = 4096usize;
+    let chunk = 64 * 1024usize;
     let mut off = 0usize;
     let mut idx = 0usize;
     while off < len {
@@ -133,9 +132,8 @@ fn mmap_font(path: &PathBuf) -> Option<MappedFont> {
             }
             return None;
         }
-        unsafe {
-            libc::madvise(p, l, libc::MADV_RANDOM);
-            if idx % 2 == 0 {
+        if idx % 2 == 0 {
+            unsafe {
                 libc::madvise(p, l, libc::MADV_DONTFORK);
             }
         }
@@ -331,19 +329,19 @@ impl FontSet {
         if alpha <= 0.001 {
             return;
         }
-        let chars: Vec<char> = text
-            .chars()
-            .filter(|c| *c != '\u{fe0f}' && *c != '\u{200d}' && *c != '\u{fe0e}')
-            .collect();
-        if chars.is_empty() {
+        let visible = |c: char| {
+            c != '\u{fe0f}' && c != '\u{200d}' && c != '\u{fe0e}'
+        };
+        let count = text.chars().filter(|c| visible(*c)).count();
+        if count == 0 {
             return;
         }
         let advance = px;
-        let total = advance * chars.len() as f32;
+        let total = advance * count as f32;
         let mut pen = cx - total / 2.0;
         let clip = self.clip;
         let mut drew = false;
-        for &c in &chars {
+        for c in text.chars().filter(|c| visible(*c)) {
             if let Some(glyph) = self.emoji_glyph(c, px) {
                 let x = pen + (advance - glyph.w as f32) / 2.0;
                 let y = cy - glyph.h as f32 / 2.0;
@@ -488,17 +486,14 @@ impl FontSet {
         color: Rgba,
         bold: bool,
     ) -> bool {
-        let chars: Vec<char> = text.chars().filter(|c| !c.is_control()).collect();
-        if chars.is_empty() {
-            return false;
-        }
-        let mut glyphs = Vec::with_capacity(chars.len());
         let mut pen = 0.0f32;
         let mut min_x = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
-        for c in chars {
+        let mut any = false;
+        for c in text.chars().filter(|c| !c.is_control()) {
+            any = true;
             let glyph = self.glyph_cache(c, px, bold, 0, 0);
             let m = &glyph.metrics;
             if m.width > 0 && m.height > 0 {
@@ -512,9 +507,8 @@ impl FontSet {
                 max_y = max_y.max(bottom);
             }
             pen += m.advance_width;
-            glyphs.push((pen, c, glyph));
         }
-        if !min_x.is_finite() || max_x <= min_x || max_y <= min_y {
+        if !any || !min_x.is_finite() || max_x <= min_x || max_y <= min_y {
             return false;
         }
         let dx = cx - (min_x + max_x) / 2.0;
@@ -522,15 +516,16 @@ impl FontSet {
         let clip = self.clip;
         let mut drawn = false;
         let mut pen = 0.0f32;
-        for (advance, c, glyph) in glyphs {
-            let m = &glyph.metrics;
+        for c in text.chars().filter(|c| !c.is_control()) {
+            let raw = self.glyph_cache(c, px, bold, 0, 0);
+            let m = &raw.metrics;
             if m.width > 0 && m.height > 0 {
                 let x = dx + pen + m.xmin as f32;
                 let y = baseline - (m.ymin + m.height as i32) as f32;
                 let (xi, qx) = quantize_subpixel(x);
                 let (yi, qy) = quantize_subpixel(y);
                 let g = if qx == 0 && qy == 0 {
-                    glyph.clone()
+                    raw.clone()
                 } else {
                     self.glyph_cache(c, px, bold, qx, qy)
                 };
@@ -547,7 +542,7 @@ impl FontSet {
                 );
                 drawn = true;
             }
-            pen = advance;
+            pen += m.advance_width;
         }
         drawn
     }

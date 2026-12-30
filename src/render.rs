@@ -571,6 +571,12 @@ impl<'a> Painter<'a> {
         color: Rgba,
         bold: bool,
     ) {
+        // Most labels fit: draw the borrowed string directly instead of
+        // allocating an ellipsized copy on every frame.
+        if self.fonts.measure(text, px, bold) <= width {
+            self.text(text, x, top, px, color, bold);
+            return;
+        }
         let clipped = self.fonts.ellipsize(text, width, px, bold);
         self.text(&clipped, x, top, px, color, bold);
     }
@@ -585,6 +591,11 @@ impl<'a> Painter<'a> {
         color: Rgba,
         bold: bool,
     ) {
+        let measured = self.fonts.measure(text, px, bold);
+        if measured <= width {
+            self.text(text, cx - measured / 2.0, top, px, color, bold);
+            return;
+        }
         let clipped = self.fonts.ellipsize(text, width, px, bold);
         let w = self.fonts.measure(&clipped, px, bold);
         self.text(&clipped, cx - w / 2.0, top, px, color, bold);
@@ -1454,13 +1465,13 @@ impl<'a> Painter<'a> {
             }
             .scale_alpha(alpha);
             let glyph = if row.glyph.is_empty() {
-                "\u{f009}".to_string()
+                "\u{f009}"
             } else {
-                row.glyph.clone()
+                row.glyph.as_str()
             };
             if row.emoji {
                 self.text_emoji_center(
-                    &glyph,
+                    glyph,
                     icon_rect.x + icon_rect.w / 2.0,
                     icon_rect.y + icon_rect.h / 2.0,
                     32.0,
@@ -1469,7 +1480,7 @@ impl<'a> Painter<'a> {
                 );
             } else {
                 self.glyph(
-                    &glyph,
+                    glyph,
                     icon_rect.x + icon_rect.w / 2.0,
                     icon_rect.y + icon_rect.h / 2.0,
                     if row.image { 22.0 } else { 18.0 },

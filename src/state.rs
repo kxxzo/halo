@@ -496,33 +496,6 @@ impl Spring {
     }
 }
 
-/// Stable hash of the launcher's full result list (independent of scroll
-/// window), so scrolling while holding a key does not retrigger a content
-/// transition on every repeat event.
-fn launcher_content_hash(mode: Mode, results: &[crate::launcher::Entry]) -> u64 {
-    let mut hash = 0xcbf29ce484222325u64;
-    let mut mix = |bytes: &[u8]| {
-        for &byte in bytes {
-            hash ^= byte as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-    };
-    mix(&[mode as u8]);
-    mix(&(results.len() as u64).to_le_bytes());
-    for entry in results {
-        mix(&[entry.kind as u8]);
-        mix(entry.name.as_bytes());
-        mix(&[0]);
-        mix(entry.generic.as_bytes());
-        mix(&[0]);
-        mix(entry.glyph.as_bytes());
-        mix(&[0]);
-        mix(entry.value.as_bytes());
-        mix(&[0xff]);
-    }
-    hash
-}
-
 /// Signed shortest cyclic offset of `item` from `center`.
 fn cyclic_offset(item: f32, center: f32, count: f32) -> f32 {
     if !(count > 0.0) {
@@ -950,6 +923,9 @@ pub struct Shell {
     /// Cleared whenever the notification list changes; bounded to avoid growth
     /// while the card width animates through many fractional widths.
     notif_wrap_cache: RefCell<HashMap<(u32, u32, u8), Arc<Vec<String>>>>,
+    /// Formatted notification time keyed by (id, received_at) so card layout
+    /// does not call chrono::Local::now() for every card on every frame.
+    notif_time_cache: RefCell<HashMap<(u32, i64), Option<String>>>,
     pub tx: Sender<AppEvent>,
     pub notif: Option<Arc<NotifShared>>,
     pub surface: Surface,
@@ -991,9 +967,13 @@ pub struct Shell {
     pub notif_scroll: f32,
     pub clock_minute: i64,
     pub last_minute: i64,
+    clock_time: String,
+    clock_date: String,
+    clock_time_w: f32,
+    clock_date_w: f32,
     pub art_ratio: f32,
     pub art_path: String,
-    last_row_sig: String,
+    last_results_rev: u64,
     last_mode: Option<Mode>,
     last_rows: Vec<RowLayout>,
     last_emoji: Vec<EmojiCellLayout>,
@@ -1014,6 +994,7 @@ pub struct Shell {
     /// don't re-apply the same image needlessly.
     wallpaper_previewed: Option<String>,
     wallpaper_requested: HashSet<PathBuf>,
+    image_requests: HashSet<(String, u32)>,
     wallpaper_last_selected: Option<usize>,
     wallpaper_last_count: usize,
     /// Side zone (left/right) of the carousel the pointer is currently in.
@@ -1072,6 +1053,13 @@ fn rss_tag() -> String {
 #[cfg(not(target_os = "linux"))]
 fn rss_tag() -> String { String::new() }
 
+fn wall_minute() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 60) as i64)
+        .unwrap_or(0)
+}
+
 impl Shell {
     fn top_margin(&self) -> f32 {
         self.cfg.general.top_margin as f32
@@ -1125,6 +1113,7 @@ impl Shell {
             notif_buf: None,
             volume_mask_buf: Vec::new(),
             notif_wrap_cache: RefCell::new(HashMap::new()),
+            notif_time_cache: RefCell::new(HashMap::new()),
             tx,
             notif: None,
             surface: Surface::None,
@@ -1173,9 +1162,13 @@ impl Shell {
             notif_scroll: 0.0,
             clock_minute: 0,
             last_minute: 0,
+            clock_time: String::new(),
+            clock_date: String::new(),
+            clock_time_w: 0.0,
+            clock_date_w: 0.0,
             art_ratio: 1.0,
             art_path: String::new(),
-            last_row_sig: String::new(),
+            last_results_rev: 0,
             last_mode: None,
             last_rows: Vec::new(),
             last_emoji: Vec::new(),
@@ -1190,12 +1183,16 @@ impl Shell {
             wallpaper_pending: None,
             wallpaper_previewed: None,
             wallpaper_requested: HashSet::new(),
+            image_requests: HashSet::new(),
             wallpaper_last_selected: None,
             wallpaper_last_count: 0,
             wallpaper_hover_side: None,
             was_animating: false,
             dirty: true,
         };
+        let minute = wall_minute();
+        shell.refresh_clock(minute);
+        shell.last_minute = minute;
         let (w, h) = shell.targets();
         shell.anims.width.jump(w);
         shell.anims.height.jump(h);
@@ -1430,6 +1427,31 @@ impl Shell {
         crate::wallpaper::request_thumbnail(&key, self.tx.clone());
     }
 
+    fn request_image(&mut self, path: &str, target: u32) {
+        let target = target.max(1);
+        if path.is_empty() || self.images.is_known(path, target) {
+            return;
+        }
+        let key = (path.to_string(), target);
+        if !self.image_requests.insert(key) {
+            return;
+        }
+        let path = path.to_string();
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("image-load".into())
+            .spawn(move || {
+                let image = crate::images::load_image(std::path::Path::new(&path), target)
+                    .map(Arc::new);
+                let _ = tx.send(AppEvent::ImageLoaded {
+                    name: path,
+                    target,
+                    image,
+                });
+                unsafe { libc::malloc_trim(0); }
+            });
+    }
+
     fn schedule_wallpaper_preview(&mut self, now: Instant) {
         if self.surface != Surface::Wallpaper {
             return;
@@ -1578,12 +1600,18 @@ impl Shell {
         }
     }
 
-    fn clock_string(&self) -> (String, String) {
+    fn refresh_clock(&mut self, minute: i64) {
         let now = chrono::Local::now();
-        (
-            now.format("%H:%M").to_string(),
-            now.format("%a %d %b").to_string(),
-        )
+        self.clock_time = now.format("%H:%M").to_string();
+        let date = now.format("%a %d %b").to_string();
+        if self.clock_date != date {
+            self.clock_date = date;
+            // Same-day vs older notification timestamps depend on the date.
+            self.notif_time_cache.borrow_mut().clear();
+        }
+        self.clock_time_w = self.fonts.measure(&self.clock_time, CLOCK_PX, true);
+        self.clock_date_w = self.fonts.measure(&self.clock_date, DATE_PX, true).ceil();
+        self.clock_minute = minute;
     }
 
     fn target_width(&self) -> f32 {
@@ -1603,8 +1631,7 @@ impl Shell {
     }
 
     pub fn idle_width(&self) -> f32 {
-        let (time, _) = self.clock_string();
-        let clock_w = self.fonts.measure(&time, CLOCK_PX, true);
+        let clock_w = self.clock_time_w;
         let show_thumb = self.show_thumb();
         let tray_w = self.tray_row_width();
         let slot_w = if show_thumb { TRAY_CARD } else { 0.0 };
@@ -1671,12 +1698,18 @@ impl Shell {
     }
 
     fn notif_time(&self, n: &Notification) -> Option<String> {
-        let time = crate::notifications::format_received_time(n.received_at, "");
-        if time.is_empty() {
-            None
-        } else {
-            Some(time)
+        let key = (n.id, n.received_at);
+        if let Some(cached) = self.notif_time_cache.borrow().get(&key) {
+            return cached.clone();
         }
+        let time = crate::notifications::format_received_time(n.received_at, "");
+        let value = if time.is_empty() { None } else { Some(time) };
+        let mut cache = self.notif_time_cache.borrow_mut();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(key, value.clone());
+        value
     }
 
     fn notif_body_width(&self, n: &Notification, width: f32, compact: bool) -> (f32, usize) {
@@ -1942,6 +1975,38 @@ impl Shell {
                 );
                 self.dirty = true;
             }
+            AppEvent::LauncherData { apps, frecency } => {
+                if self.launcher.install_apps(apps, frecency) {
+                    if self.surface == Surface::Launcher {
+                        self.launcher.refresh();
+                    }
+                    self.dirty = true;
+                }
+            }
+            AppEvent::IconIndex(index) => {
+                self.images.install_index(index);
+            }
+            AppEvent::PreloadedIcons(icons) => {
+                let redraw = self.surface == Surface::Launcher;
+                for (name, target, image) in icons {
+                    self.images.insert_cached(&name, target, Some(image));
+                }
+                if redraw {
+                    self.dirty = true;
+                }
+            }
+            AppEvent::ImageLoaded {
+                name,
+                target,
+                image,
+            } => {
+                self.image_requests.remove(&(name.clone(), target));
+                let loaded = image.is_some();
+                self.images.insert_cached(&name, target, image);
+                if loaded {
+                    self.dirty = true;
+                }
+            }
             AppEvent::Tick => {}
         }
     }
@@ -2087,8 +2152,8 @@ impl Shell {
             self.tray_anchor = 0.0;
         }
         if surface == Surface::Launcher {
-            self.last_row_sig.clear();
             self.last_mode = None;
+            self.last_results_rev = 0;
             self.last_rows.clear();
             self.last_emoji.clear();
             self.outgoing_rows.clear();
@@ -2186,6 +2251,53 @@ impl Shell {
         }
     }
 
+    /// Delay until the next timer-driven wakeup. Animation frames are paced
+    /// by wl_surface.frame callbacks, so the timer only needs to wake for wall
+    /// clock rollover or pending UI deadlines, not every 16 ms while idle.
+    pub fn next_poll_delay(&self, now: Instant) -> Duration {
+        let mut delay = Duration::from_secs(60);
+        let mut consider = |candidate: Duration| {
+            if candidate < delay {
+                delay = candidate;
+            }
+        };
+        if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            let rem_ns = (60 - d.as_secs() % 60) * 1_000_000_000u64;
+            let ns = rem_ns
+                .saturating_sub(d.subsec_nanos() as u64)
+                .saturating_add(2_000_000);
+            consider(Duration::from_nanos(ns.max(1_000_000)));
+        }
+        if self.preview && self.surface == Surface::None && !self.hovered {
+            let deadline =
+                self.preview_at + Duration::from_millis(self.cfg.notifications.preview_ms);
+            consider(deadline.saturating_duration_since(now));
+        }
+        if self.surface == Surface::Launcher && self.launcher.splash.is_none() {
+            consider(self.caret_next.saturating_duration_since(now));
+        }
+        if self.closing.is_some() {
+            let deadline = self.closing_at + Duration::from_millis(280);
+            consider(deadline.saturating_duration_since(now));
+        }
+        if let Some(at) = self.menu_close_at {
+            consider(at.saturating_duration_since(now));
+        }
+        if let Some((_, started, shown)) = &self.osd {
+            let ms = if *shown { 900 } else { 1200 };
+            let deadline = *started + Duration::from_millis(ms);
+            consider(deadline.saturating_duration_since(now));
+        }
+        if let Some(splash) = &self.launcher.splash {
+            let deadline = splash.started + Duration::from_millis(340);
+            consider(deadline.saturating_duration_since(now));
+        }
+        if let Some((_, due)) = &self.wallpaper_pending {
+            consider(due.saturating_duration_since(now));
+        }
+        delay.max(Duration::from_millis(1))
+    }
+
     pub fn tick(&mut self, now: Instant) -> bool {
         self.anims.step(now);
         for spring in self.launcher_highlight.iter_mut() {
@@ -2260,14 +2372,14 @@ impl Shell {
             && self.osd.is_none()
             && self.wallpaper_pending.is_none()
             && self.launcher.splash.is_none();
+        let minute = wall_minute();
         if quiescent {
-            let minute = chrono::Local::now().timestamp() / 60;
             if minute == self.last_minute {
                 return false;
             }
             self.last_minute = minute;
         } else {
-            self.last_minute = chrono::Local::now().timestamp() / 60;
+            self.last_minute = minute;
             if settling {
                 // A tween just reached its target. Paint once more at the exact
                 // final values instead of leaving the last sub-frame off.
@@ -2327,9 +2439,8 @@ impl Shell {
             self.close_surface(now);
         }
 
-        let minute = chrono::Local::now().format("%H%M").to_string().parse::<i64>().unwrap_or(0);
         if minute != self.clock_minute {
-            self.clock_minute = minute;
+            self.refresh_clock(minute);
             self.dirty = true;
         }
 
@@ -2339,12 +2450,7 @@ impl Shell {
         self.anims.height.set(th, dur, now);
 
         let wide = self.wide();
-        let date_w = if wide {
-            let (_, date) = self.clock_string();
-            self.fonts.measure(&date, DATE_PX, true).ceil()
-        } else {
-            0.0
-        };
+        let date_w = if wide { self.clock_date_w } else { 0.0 };
         self.anims.date.set(date_w, self.motion(220.0), now);
         self.anims
             .date_gap
@@ -2553,8 +2659,9 @@ impl Shell {
         layout.workspaces = dots;
 
         // clock: one consistent size whether collapsed or expanded.
-        let (time, date) = self.clock_string();
-        let time_w = self.fonts.measure(&time, CLOCK_PX, true);
+        let time = self.clock_time.clone();
+        let date = self.clock_date.clone();
+        let time_w = self.clock_time_w;
         let date_w = self.anims.date.value(now);
         let spacing = self.anims.date_gap.value(now);
         let total = date_w + spacing + time_w;
@@ -2984,7 +3091,10 @@ impl Shell {
                 || self.closing == Some(Surface::Media)
                 || t > 0.01;
             let target = if full { 512 } else { 128 };
-            layout.hero_image = self.images.image_path(&art_path, target);
+            layout.hero_image = self.images.cached_image(&art_path, target);
+            if layout.hero_image.is_none() {
+                self.request_image(&art_path, target);
+            }
         }
         if self.show_thumb() && t < 0.5 {
             layout.hits.push(Hit {
@@ -3252,18 +3362,10 @@ impl Shell {
             0.0
         };
         let list = Rect::new(x + INSET, list_y, w - 2.0 * INSET, list_h);
-        let sig = format!(
-            "{:?}#{:x}",
-            mode,
-            if shown && self.launcher.show_list() {
-                launcher_content_hash(mode, &self.launcher.results)
-            } else {
-                0
-            }
-        );
         let content_changed = self.surface == Surface::Launcher
             && self.last_mode.is_some()
-            && self.last_row_sig != sig
+            && (self.last_mode != Some(mode)
+                || self.last_results_rev != self.launcher.results_rev)
             && (!self.last_rows.is_empty() || !self.last_emoji.is_empty())
             && list_h > 0.0;
         let scroll_step = self.launcher_scroll_step();
@@ -3419,7 +3521,7 @@ impl Shell {
             self.content_slide = view_change;
         }
         self.last_mode = Some(mode);
-        self.last_row_sig = sig;
+        self.last_results_rev = self.launcher.results_rev;
         let mut outgoing_rows = Vec::new();
         let mut outgoing_emoji = Vec::new();
         let mut content_offset = 0.0;

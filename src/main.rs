@@ -40,6 +40,17 @@ pub enum AppEvent {
         path: String,
         image: Arc<images::DecodedImage>,
     },
+    LauncherData {
+        apps: Vec<launcher::AppEntry>,
+        frecency: std::collections::HashMap<String, launcher::Frecency>,
+    },
+    IconIndex(std::collections::HashMap<String, std::path::PathBuf>),
+    PreloadedIcons(Vec<(String, u32, Arc<images::DecodedImage>)>),
+    ImageLoaded {
+        name: String,
+        target: u32,
+        image: Option<Arc<images::DecodedImage>>,
+    },
     Tick,
 }
 
@@ -238,5 +249,38 @@ pub fn start_services(
     tray::start(tx.clone());
     start_theme_watch(tx.clone());
     start_clipboard_watch(tx.clone());
+    // Walk the app list and icon tree and pre-decode the app icons off the UI
+    // thread while Wayland and fonts are still starting, so opening the
+    // launcher neither scans nor decodes synchronously.
+    {
+        let tx = tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("launcher-scan".into())
+            .spawn(move || {
+                let apps = launcher::scan_apps();
+                let frecency = launcher::load_frecency();
+                let mut seen = std::collections::HashSet::new();
+                let icon_names: Vec<String> = apps
+                    .iter()
+                    .filter(|app| !app.icon.is_empty() && seen.insert(app.icon.clone()))
+                    .map(|app| app.icon.clone())
+                    .collect();
+                let _ = tx.send(AppEvent::LauncherData { apps, frecency });
+                let index = images::build_index();
+                let icon_paths: Vec<(String, std::path::PathBuf)> = icon_names
+                    .into_iter()
+                    .filter_map(|name| index.get(&name).map(|path| (name, path.clone())))
+                    .collect();
+                let _ = tx.send(AppEvent::IconIndex(index));
+                let mut preloaded = Vec::with_capacity(icon_paths.len());
+                for (name, path) in icon_paths {
+                    if let Some(image) = images::load_image(&path, 28) {
+                        preloaded.push((name, 28, Arc::new(image)));
+                    }
+                }
+                let _ = tx.send(AppEvent::PreloadedIcons(preloaded));
+                unsafe { libc::malloc_trim(0); }
+            });
+    }
     notif
 }
