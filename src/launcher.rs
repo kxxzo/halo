@@ -1592,7 +1592,9 @@ fn search_web(query: &str, cfg: &Config) {
     }
     let encoded = url_encode(query);
     let url = cfg.general.web_search.replace("{}", &encoded);
-    let _ = Command::new("xdg-open").arg(url).spawn();
+    let mut cmd = Command::new("xdg-open");
+    cmd.arg(url);
+    let _ = crate::spawn_detached(&mut cmd);
 }
 
 fn url_encode(text: &str) -> String {
@@ -1821,18 +1823,8 @@ fn launch_app(app: &AppEntry, cfg: &Config) {
         Command::new(program)
     };
     cmd.args(args);
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::null());
-    cmd.stderr(Stdio::null());
-    match cmd.spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        Err(err) => {
-            crate::notifications::log(&format!("launch {}: {err}", app.name));
-        }
+    if let Err(err) = crate::spawn_detached(&mut cmd) {
+        crate::notifications::log(&format!("launch {}: {err}", app.name));
     }
 }
 

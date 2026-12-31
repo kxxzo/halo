@@ -344,11 +344,8 @@ fn wait_for_awww() -> String {
             _ => {
                 if !spawned {
                     spawned = true;
-                    let _ = Command::new("awww-daemon")
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn();
+                    let mut cmd = Command::new("awww-daemon");
+                    let _ = crate::spawn_detached(&mut cmd);
                 }
             }
         }

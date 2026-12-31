@@ -100,6 +100,9 @@ These replace the old `qs ipc call ...` bindings.
   512 px only for the open panel; `malloc_trim` returns decode scratch after
   image loads and panel closes. `HALO_MEM_TRACE=1` prints RSS after each startup
   stage.
+- Launcher apps, web links and notification attachments are spawned in their
+  own session/process group with closed standard streams, so closing or
+  restarting Halo leaves them running.
 - MPD connects over the Unix socket if available, otherwise TCP
   `127.0.0.1:6600` (rmpc's default). Image formats are guessed from file
   contents, so rmpc album art saves (extensionless or JPEG-in-`.png`) decode in

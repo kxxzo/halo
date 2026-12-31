@@ -168,6 +168,34 @@ fn decode_base64(input: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Spawn a long-lived application in its own session and process group, with
+/// no inherited terminal or standard streams. Closing or restarting Halo then
+/// cannot deliver SIGHUP or process-group signals to apps it launched.
+pub fn spawn_detached(command: &mut std::process::Command) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut child = command.spawn()?;
+    let _ = std::thread::Builder::new()
+        .name("child-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
 pub fn start_clipboard_watch(tx: calloop::channel::Sender<AppEvent>) {
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -284,4 +312,46 @@ pub fn start_services(
             });
     }
     notif
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn detached_child_starts_new_session() {
+        let path = std::env::temp_dir().join(format!(
+            "halo-detach-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            &format!("echo $$ > '{}'; exec sleep 5", path.display()),
+        ]);
+        crate::spawn_detached(&mut cmd).expect("spawn detached");
+        let mut pid = String::new();
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                pid = text.trim().to_string();
+                if !pid.is_empty() {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_file(&path);
+        assert!(!pid.is_empty(), "child did not start");
+        let pid: i32 = pid.parse().expect("pid");
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("proc stat");
+        let after = stat.rsplit_once(')').expect("stat fields").1;
+        let fields: Vec<&str> = after.split_whitespace().collect();
+        let session: i32 = fields[3].parse().expect("session id");
+        assert_eq!(session, pid, "child was not detached into its own session");
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
 }

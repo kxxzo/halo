@@ -4128,7 +4128,9 @@ impl Shell {
                             _ => None,
                         });
                         if let Some(target) = target.filter(|t| !t.is_empty() && !t.starts_with('-')) {
-                            let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+                            let mut cmd = std::process::Command::new("xdg-open");
+                            cmd.arg(target);
+                            let _ = crate::spawn_detached(&mut cmd);
                         }
                     }
                 }
