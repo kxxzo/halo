@@ -1,8 +1,9 @@
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::images::DecodedImage;
@@ -11,11 +12,27 @@ const EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif",
 pub const THUMB_TARGET: u32 = 384;
 
 static APPLY_TX: OnceLock<Sender<PathBuf>> = OnceLock::new();
-static THUMB_TX: OnceLock<Sender<ThumbRequest>> = OnceLock::new();
+static THUMB_QUEUE: OnceLock<Arc<ThumbQueue>> = OnceLock::new();
 
-struct ThumbRequest {
+const THUMB_CACHE_MAGIC: &[u8; 4] = b"HLW1";
+const THUMB_CACHE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+struct ThumbJob {
     path: PathBuf,
     tx: calloop::channel::Sender<crate::AppEvent>,
+    background: bool,
+}
+
+struct ThumbState {
+    urgent: VecDeque<ThumbJob>,
+    background: VecDeque<ThumbJob>,
+    active: HashSet<PathBuf>,
+    background_running: bool,
+}
+
+struct ThumbQueue {
+    state: Mutex<ThumbState>,
+    ready: Condvar,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,6 +134,109 @@ fn scan_dir(dir: &Path, current: Option<&Path>) -> Vec<WallpaperEntry> {
     entries
 }
 
+fn thumb_cache_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::config::home().join(".cache"));
+    base.join("halo").join("wallpaper-thumbs")
+}
+
+fn thumb_cache_key(path: &Path, target: u32) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > crate::images::MAX_IMAGE_FILE_BYTES {
+        return None;
+    }
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let canonical = canonical_or_self(path);
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h2 = 0x8422_2325_cbf2_9ce4u64;
+    let bytes = canonical.to_string_lossy();
+    for byte in bytes
+        .as_bytes()
+        .iter()
+        .copied()
+        .chain(meta.len().to_le_bytes())
+        .chain(modified.to_le_bytes())
+        .chain(target.to_le_bytes())
+    {
+        let b = byte as u64;
+        h1 = (h1 ^ b).wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = (h2 ^ (b.wrapping_add(0x9e37_79b9_7f4a_7c15)))
+            .wrapping_mul(0x0000_0100_0000_01b3)
+            .rotate_left(5);
+    }
+    Some(format!("{h1:016x}{h2:016x}"))
+}
+
+fn read_thumbnail_cache_file(path: &Path) -> Option<DecodedImage> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() < 12 || meta.len() > THUMB_CACHE_MAX_BYTES {
+        return None;
+    }
+    let data = std::fs::read(path).ok()?;
+    if data.len() < 12 || &data[0..4] != THUMB_CACHE_MAGIC {
+        return None;
+    }
+    let width = u32::from_le_bytes(data[4..8].try_into().ok()?);
+    let height = u32::from_le_bytes(data[8..12].try_into().ok()?);
+    if width == 0 || height == 0 || width > 1024 || height > 1024 {
+        return None;
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if data.len() != 12 + expected {
+        return None;
+    }
+    Some(DecodedImage {
+        width,
+        height,
+        data: data[12..].to_vec(),
+    })
+}
+
+fn write_thumbnail_cache_file(dir: &Path, key: &str, image: &DecodedImage) -> Option<()> {
+    if image.width == 0
+        || image.height == 0
+        || image.data.len() != (image.width * image.height * 4) as usize
+    {
+        return None;
+    }
+    std::fs::create_dir_all(dir).ok()?;
+    let mut bytes = Vec::with_capacity(12 + image.data.len());
+    bytes.extend_from_slice(THUMB_CACHE_MAGIC);
+    bytes.extend_from_slice(&image.width.to_le_bytes());
+    bytes.extend_from_slice(&image.height.to_le_bytes());
+    bytes.extend_from_slice(&image.data);
+    let final_path = dir.join(format!("{key}.rgba"));
+    let tmp_path = dir.join(format!(
+        ".{key}.{}.{}.tmp",
+        std::process::id(),
+        std::thread::current().name().unwrap_or("thumb")
+    ));
+    std::fs::write(&tmp_path, &bytes).ok()?;
+    std::fs::rename(&tmp_path, &final_path).ok()?;
+    Some(())
+}
+
+fn load_cached_thumbnail(path: &Path, target: u32) -> Option<DecodedImage> {
+    let key = thumb_cache_key(path, target)?;
+    read_thumbnail_cache_file(&thumb_cache_dir().join(format!("{key}.rgba")))
+}
+
+fn store_thumbnail_cache(path: &Path, target: u32, image: &DecodedImage) {
+    let Some(key) = thumb_cache_key(path, target) else {
+        return;
+    };
+    let _ = write_thumbnail_cache_file(&thumb_cache_dir(), &key, image);
+}
+
 /// Decode a wallpaper off the UI thread into a small preview. Wallpaper
 /// sources can be much larger than the shell's generic image limits (4K/6K),
 /// so they get their own bounded decode budget and are immediately resized.
@@ -132,8 +252,7 @@ pub fn decode_thumbnail(path: &Path, target: u32) -> Option<DecodedImage> {
     let mut reader = image::ImageReader::open(path).ok()?;
     reader.limits(limits);
     let img = reader.with_guessed_format().ok()?.decode().ok()?;
-    let rgba = img.to_rgba8();
-    let (w, h) = (rgba.width(), rgba.height());
+    let (w, h) = (img.width(), img.height());
     if w == 0 || h == 0 {
         return None;
     }
@@ -142,14 +261,17 @@ pub fn decode_thumbnail(path: &Path, target: u32) -> Option<DecodedImage> {
     if scale < 0.999 {
         let nw = ((w as f32 * scale).round() as u32).max(1);
         let nh = ((h as f32 * scale).round() as u32).max(1);
-        let resized = image::imageops::resize(&rgba, nw, nh, image::imageops::FilterType::Triangle);
-        drop(rgba);
+        // Fast integer block averaging on the native channels avoids turning a
+        // full 6K image into RGBA just to shrink it, and is substantially
+        // cheaper than a floating-point Triangle resample from full size.
+        let resized = img.thumbnail_exact(nw, nh).to_rgba8();
         return Some(DecodedImage {
             width: nw,
             height: nh,
             data: resized.into_raw(),
         });
     }
+    let rgba = img.to_rgba8();
     Some(DecodedImage {
         width: w,
         height: h,
@@ -157,35 +279,148 @@ pub fn decode_thumbnail(path: &Path, target: u32) -> Option<DecodedImage> {
     })
 }
 
-/// Queue an off-thread thumbnail decode for a wallpaper path. Requests are
-/// processed sequentially by one worker so a folder of 4K/6K images cannot
-/// multiply decode memory spikes.
-pub fn request_thumbnail(path: &Path, tx: calloop::channel::Sender<crate::AppEvent>) {
-    let queue = THUMB_TX.get_or_init(|| {
-        let (queue, rx) = mpsc::channel::<ThumbRequest>();
-        let spawned = std::thread::Builder::new()
-            .name("wallpaper-thumb".into())
-            .spawn(move || {
-                while let Ok(req) = rx.recv() {
-                    if let Some(image) = decode_thumbnail(&req.path, THUMB_TARGET) {
-                        let _ = req.tx.send(crate::AppEvent::WallpaperThumb {
-                            path: req.path.to_string_lossy().into_owned(),
+fn cached_or_decode_thumbnail(path: &Path, target: u32) -> Option<DecodedImage> {
+    if let Some(image) = load_cached_thumbnail(path, target) {
+        return Some(image);
+    }
+    let image = decode_thumbnail(path, target)?;
+    store_thumbnail_cache(path, target, &image);
+    Some(image)
+}
+
+fn thumb_queue() -> &'static Arc<ThumbQueue> {
+    THUMB_QUEUE.get_or_init(|| {
+        let queue = Arc::new(ThumbQueue {
+            state: Mutex::new(ThumbState {
+                urgent: VecDeque::new(),
+                background: VecDeque::new(),
+                active: HashSet::new(),
+                background_running: false,
+            }),
+            ready: Condvar::new(),
+        });
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 3);
+        for index in 0..workers {
+            let queue = Arc::clone(&queue);
+            let spawned = std::thread::Builder::new()
+                .name(format!("wallpaper-thumb-{index}"))
+                .spawn(move || loop {
+                    let job = {
+                        let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(job) = state.urgent.pop_front() {
+                                break job;
+                            }
+                            // Keep one worker reserved for background warming
+                            // so opening the wallpaper panel never waits behind
+                            // speculative decodes.
+                            if !state.background_running {
+                                if let Some(job) = state.background.pop_front() {
+                                    state.background_running = true;
+                                    break job;
+                                }
+                            }
+                            state = queue.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    if let Some(image) = cached_or_decode_thumbnail(&job.path, THUMB_TARGET) {
+                        let _ = job.tx.send(crate::AppEvent::WallpaperThumb {
+                            path: job.path.to_string_lossy().into_owned(),
                             image: Arc::new(image),
                         });
                     }
+                    {
+                        let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.active.remove(&job.path);
+                        if job.background {
+                            state.background_running = false;
+                        }
+                    }
+                    queue.ready.notify_all();
                     unsafe { libc::malloc_trim(0); }
-                }
-            });
-        if spawned.is_err() {
-            let (queue, _rx) = mpsc::channel::<ThumbRequest>();
-            return queue;
+                });
+            if spawned.is_err() {
+                break;
+            }
         }
         queue
-    });
-    let _ = queue.send(ThumbRequest {
+    })
+}
+
+/// Queue an off-thread thumbnail decode for a wallpaper path. A small worker
+/// pool decodes the few visible cards in parallel while deduplicating requests
+/// and prioritizing the focused wallpaper over its peeking neighbours.
+pub fn request_thumbnail(
+    path: &Path,
+    tx: calloop::channel::Sender<crate::AppEvent>,
+    urgent: bool,
+) {
+    let queue = thumb_queue();
+    let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.active.contains(path) {
+        // A visible card supersedes the same path waiting in the speculative
+        // background queue.
+        if urgent {
+            if let Some(pos) = state.background.iter().position(|job| job.path == path) {
+                let mut job = state.background.remove(pos).unwrap();
+                job.background = false;
+                state.urgent.push_back(job);
+                queue.ready.notify_one();
+            }
+        }
+        return;
+    }
+    state.active.insert(path.to_path_buf());
+    let job = ThumbJob {
         path: path.to_path_buf(),
         tx,
-    });
+        background: !urgent,
+    };
+    if urgent {
+        state.urgent.push_back(job);
+    } else {
+        state.background.push_back(job);
+    }
+    queue.ready.notify_one();
+}
+
+/// Populate the in-memory cache from previously generated on-disk thumbnails
+/// on startup, then warm anything still missing on a single low-priority
+/// worker after a short idle delay. Opening the wallpaper panel is immediate
+/// once thumbnails have been generated, and visible cards always take priority
+/// over speculative background decoding.
+pub fn preload_cached(tx: calloop::channel::Sender<crate::AppEvent>) {
+    let spawned = std::thread::Builder::new()
+        .name("wallpaper-cache".into())
+        .spawn(move || {
+            let mut missing = Vec::new();
+            for entry in scan() {
+                let key = match thumb_cache_key(&entry.path, THUMB_TARGET) {
+                    Some(key) => key,
+                    None => continue,
+                };
+                let cache_path = thumb_cache_dir().join(format!("{key}.rgba"));
+                if let Some(image) = read_thumbnail_cache_file(&cache_path) {
+                    let _ = tx.send(crate::AppEvent::WallpaperThumb {
+                        path: entry.path.to_string_lossy().into_owned(),
+                        image: Arc::new(image),
+                    });
+                } else {
+                    missing.push(entry.path);
+                }
+            }
+            if missing.is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(800));
+            for path in missing {
+                request_thumbnail(&path, tx.clone(), false);
+            }
+        });
+    let _ = spawned;
 }
 
 /// Queue a wallpaper application. A single worker coalesces rapid hover
@@ -357,6 +592,28 @@ fn wait_for_awww() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbnail_cache_roundtrips_and_validates() {
+        let dir = std::env::temp_dir().join(format!(
+            "halo-thumb-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let image = DecodedImage {
+            width: 2,
+            height: 2,
+            data: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+        };
+        write_thumbnail_cache_file(&dir, "key", &image).unwrap();
+        let loaded = read_thumbnail_cache_file(&dir.join("key.rgba")).unwrap();
+        assert_eq!(loaded.width, image.width);
+        assert_eq!(loaded.height, image.height);
+        assert_eq!(loaded.data, image.data);
+        std::fs::write(dir.join("bad.rgba"), b"nope").unwrap();
+        assert!(read_thumbnail_cache_file(&dir.join("bad.rgba")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn scan_filters_images_and_marks_current() {

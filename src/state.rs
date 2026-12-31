@@ -1455,7 +1455,7 @@ impl Shell {
         self.bar_height() + WALLPAPER_PAD + card_h + BOTTOM_INSET
     }
 
-    fn request_wallpaper_thumb(&mut self, path: &str) {
+    fn request_wallpaper_thumb(&mut self, path: &str, urgent: bool) {
         if path.is_empty()
             || self.images.has_cached(path, crate::wallpaper::THUMB_TARGET)
         {
@@ -1465,7 +1465,7 @@ impl Shell {
         if !self.wallpaper_requested.insert(key.clone()) {
             return;
         }
-        crate::wallpaper::request_thumbnail(&key, self.tx.clone());
+        crate::wallpaper::request_thumbnail(&key, self.tx.clone(), urgent);
     }
 
     fn request_image(&mut self, path: &str, target: u32) {
@@ -2047,7 +2047,11 @@ impl Shell {
                     crate::wallpaper::THUMB_TARGET,
                     image,
                 );
-                self.dirty = true;
+                if self.surface == Surface::Wallpaper
+                    || self.closing == Some(Surface::Wallpaper)
+                {
+                    self.dirty = true;
+                }
             }
             AppEvent::LauncherData { apps, frecency } => {
                 if self.launcher.install_apps(apps, frecency)
@@ -3340,6 +3344,11 @@ impl Shell {
             self.wallpaper_last_count = count;
         }
         let slide = self.anims.wallpaper_slide.value(now);
+        if active && count > 0 {
+            let selected = self.wallpaper_selected.min(count - 1);
+            let path = self.wallpapers[selected].path.to_string_lossy().into_owned();
+            self.request_wallpaper_thumb(&path, true);
+        }
         let mut cards = Vec::new();
         for i in 0..count {
             let offset = cyclic_offset(i as f32, slide, count as f32);
@@ -3366,7 +3375,7 @@ impl Shell {
             }
             let path = self.wallpapers[i].path.to_string_lossy().into_owned();
             if active {
-                self.request_wallpaper_thumb(&path);
+                self.request_wallpaper_thumb(&path, true);
             }
             cards.push(WallpaperCardLayout {
                 rect,

@@ -278,6 +278,7 @@ pub fn start_services(
     tray::start(tx.clone());
     start_theme_watch(tx.clone());
     start_clipboard_watch(tx.clone());
+    wallpaper::preload_cached(tx.clone());
     // Walk the app list and icon tree and pre-decode the app icons off the UI
     // thread while Wayland and fonts are still starting, so opening the
     // launcher neither scans nor decodes synchronously.
