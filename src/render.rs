@@ -1,6 +1,8 @@
 use tiny_skia::{Pixmap, PixmapMut};
 
-use crate::icons::{Icon, IconStore};
+use crate::icons::{
+    Icon, IconStore, WEIGHT_BOLD, WEIGHT_LIGHT, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SPLASH,
+};
 use crate::images;
 use crate::launcher::EntryIcon;
 use crate::state::{
@@ -539,14 +541,27 @@ impl<'a> Painter<'a> {
     }
 
     /// Draw a built-in SVG icon, tinted with `color` and centered on `(cx, cy)`.
-    fn icon(&mut self, icon: Icon, cx: f32, cy: f32, size: f32, color: Rgba) {
+    /// `weight` is the context stroke weight; fading icons also thin toward
+    /// their outline so appearance/disappearance carries a weight change while
+    /// preserving the existing alpha fade.
+    fn icon(&mut self, icon: Icon, cx: f32, cy: f32, size: f32, color: Rgba, weight: f32) {
         if color.a == 0 {
             return;
         }
         let cx = cx - self.ox;
         let cy = cy - self.oy;
-        self.icons
-            .draw(&mut self.pix, icon, cx, cy, size, color, self.clip);
+        let presence = color.a as f32 / 255.0;
+        let animated_weight = weight * (0.58 + 0.42 * presence.clamp(0.0, 1.0));
+        self.icons.draw(
+            &mut self.pix,
+            icon,
+            cx,
+            cy,
+            size,
+            color,
+            animated_weight,
+            self.clip,
+        );
     }
 
     fn text_right(&mut self, text: &str, right: f32, top: f32, px: f32, color: Rgba, bold: bool) {
@@ -768,6 +783,7 @@ impl<'a> Painter<'a> {
                 badge.y + badge.h / 2.0,
                 14.0,
                 theme.on_secondary_container.scale_alpha(alpha),
+                WEIGHT_MEDIUM,
             );
             self.text_center(
                 "No notifications",
@@ -907,6 +923,7 @@ impl<'a> Painter<'a> {
                 icon_cy,
                 15.0,
                 theme.on_secondary_container.scale_alpha(alpha),
+                WEIGHT_REGULAR,
             );
         }
         let title_x = rect.x + pad + NOTIF_ICON + 8.0;
@@ -978,6 +995,11 @@ impl<'a> Painter<'a> {
             close.y + close.h / 2.0,
             15.0,
             color.scale_alpha(alpha),
+            if card.close_hover {
+                WEIGHT_MEDIUM
+            } else {
+                WEIGHT_LIGHT
+            },
         );
     }
 
@@ -1022,12 +1044,20 @@ impl<'a> Painter<'a> {
         } else {
             theme.on_secondary_container
         };
+        let volume_weight = if mute_hover {
+            WEIGHT_BOLD
+        } else if vol.muted {
+            WEIGHT_REGULAR
+        } else {
+            WEIGHT_MEDIUM
+        };
         self.icon(
             vol.glyph,
             vol.mute.x + vol.mute.w / 2.0,
             vol.mute.y + vol.mute.h / 2.0,
             18.0,
             glyph_color.scale_alpha(alpha),
+            volume_weight,
         );
         let percent_lh = self.fonts.line_height(15.0, true);
         self.text_right(
@@ -1129,12 +1159,22 @@ impl<'a> Painter<'a> {
                 } else {
                     theme.on_surface_variant
                 };
+                let weight = if !control.enabled {
+                    WEIGHT_LIGHT
+                } else if control.hovered {
+                    WEIGHT_BOLD
+                } else if control.filled {
+                    WEIGHT_MEDIUM
+                } else {
+                    WEIGHT_REGULAR
+                };
                 self.icon(
                     control.glyph,
                     cx,
                     cy,
                     control.size + 2.0,
                     color.scale_alpha(a),
+                    weight,
                 );
             } else {
                 if control.hovered && control.enabled {
@@ -1149,12 +1189,20 @@ impl<'a> Painter<'a> {
                 } else {
                     theme.on_surface.scale_alpha(0.55)
                 };
+                let weight = if !control.enabled {
+                    WEIGHT_LIGHT
+                } else if control.hovered {
+                    WEIGHT_BOLD
+                } else {
+                    WEIGHT_REGULAR
+                };
                 self.icon(
                     control.glyph,
                     cx,
                     cy,
                     control.size + 2.0,
                     color.scale_alpha(a),
+                    weight,
                 );
             }
         }
@@ -1282,6 +1330,7 @@ impl<'a> Painter<'a> {
                     rect.y + rect.h / 2.0,
                     20.0,
                     color.scale_alpha(search_alpha),
+                    if *primary { WEIGHT_MEDIUM } else { WEIGHT_REGULAR },
                 );
             }
             if let Some(query_clip) = self.clip_to(launcher.query_clip) {
@@ -1406,6 +1455,7 @@ impl<'a> Painter<'a> {
                     rect.y + rect.h / 2.0,
                     rect.w * 0.72,
                     theme.primary,
+                    WEIGHT_SPLASH,
                 );
             }
         }
@@ -1474,12 +1524,18 @@ impl<'a> Painter<'a> {
                     );
                 }
                 EntryIcon::Svg(icon) => {
+                    let weight = if row.confirming || row.selected {
+                        WEIGHT_MEDIUM
+                    } else {
+                        WEIGHT_REGULAR
+                    };
                     self.icon(
                         *icon,
                         icon_rect.x + icon_rect.w / 2.0,
                         icon_rect.y + icon_rect.h / 2.0,
                         if row.image { 24.0 } else { 20.0 },
                         color,
+                        weight,
                     );
                 }
             }
@@ -1537,6 +1593,11 @@ impl<'a> Painter<'a> {
                 del.y + del.h / 2.0,
                 16.0,
                 color.scale_alpha(alpha),
+                if row.delete_hover {
+                    WEIGHT_BOLD
+                } else {
+                    WEIGHT_LIGHT
+                },
             );
         }
     }
@@ -1591,17 +1652,18 @@ impl<'a> Painter<'a> {
             if row.checkable {
                 // Checkbox / radio control: unchecked outline, checked or
                 // partial primary icon. Respect the app's toggle-type.
-                let (icon, color) = if row.radio {
+                let (icon, color, weight) = if row.radio {
                     (
                         if row.checked { Icon::RadioChecked } else { Icon::Radio },
                         if row.checked { theme.primary } else { theme.on_surface_variant },
+                        if row.checked { WEIGHT_MEDIUM } else { WEIGHT_LIGHT },
                     )
                 } else if row.partial {
-                    (Icon::CheckboxPartial, theme.primary)
+                    (Icon::CheckboxPartial, theme.primary, WEIGHT_MEDIUM)
                 } else if row.checked {
-                    (Icon::CheckboxChecked, theme.primary)
+                    (Icon::CheckboxChecked, theme.primary, WEIGHT_MEDIUM)
                 } else {
-                    (Icon::Checkbox, theme.on_surface_variant)
+                    (Icon::Checkbox, theme.on_surface_variant, WEIGHT_LIGHT)
                 };
                 self.icon(
                     icon,
@@ -1609,6 +1671,7 @@ impl<'a> Painter<'a> {
                     lead.y + lead.h / 2.0,
                     16.0,
                     color.scale_alpha(state_alpha),
+                    weight,
                 );
             } else if let Some(icon) = &row.icon {
                 self.app_icon(icon, lead, 16, state_alpha);
@@ -1640,6 +1703,7 @@ impl<'a> Painter<'a> {
                     row.rect.y + row.rect.h / 2.0,
                     15.0,
                     theme.on_surface_variant.scale_alpha(state_alpha),
+                    WEIGHT_LIGHT,
                 );
             }
         }
@@ -1762,6 +1826,7 @@ impl<'a> Painter<'a> {
                 rect.y + rect.h / 2.0,
                 (rect.h * 0.46).round().max(12.0),
                 theme.on_surface_variant,
+                WEIGHT_REGULAR,
             );
         }
     }
@@ -1791,6 +1856,7 @@ impl<'a> Painter<'a> {
             rect.y + rect.h / 2.0,
             16.0,
             theme.on_secondary_container.scale_alpha(alpha),
+            if hover { WEIGHT_MEDIUM } else { WEIGHT_LIGHT },
         );
     }
 }

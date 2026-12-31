@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use tiny_skia::{Pixmap, PixmapMut, Transform};
@@ -5,8 +6,22 @@ use tiny_skia::{Pixmap, PixmapMut, Transform};
 use crate::images::Clip;
 use crate::theme::Rgba;
 
+/// Stroke-weight multipliers for the contexts the built-in icons appear in.
+/// The SVGs are drawn with a 1.8 unit base stroke at `WEIGHT_REGULAR`.
+pub const WEIGHT_LIGHT: f32 = 0.82;
+pub const WEIGHT_REGULAR: f32 = 1.0;
+pub const WEIGHT_MEDIUM: f32 = 1.16;
+pub const WEIGHT_BOLD: f32 = 1.32;
+/// Large splash artwork reads better with a comparatively lighter stroke.
+pub const WEIGHT_SPLASH: f32 = 0.68;
+
+const WEIGHT_STEPS: f32 = 16.0;
+const MIN_WEIGHT: f32 = 0.35;
+const MAX_WEIGHT: f32 = 2.2;
+
 /// Built-in interface icons, rasterized from the SVG files in
-/// `assets/icons` once per displayed size and tinted with the theme color.
+/// `assets/icons` once per displayed size and weight, then tinted with the
+/// theme color.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     Search,
@@ -103,6 +118,71 @@ impl Icon {
     }
 }
 
+fn weight_key(weight: f32) -> u8 {
+    (weight.clamp(MIN_WEIGHT, MAX_WEIGHT) * WEIGHT_STEPS).round() as u8
+}
+
+fn weight_from_key(key: u8) -> f32 {
+    key as f32 / WEIGHT_STEPS
+}
+
+fn parse_attr_float(raw: &str) -> Option<f32> {
+    raw.parse::<f32>()
+        .ok()
+        .or_else(|| {
+            if raw.starts_with('.') {
+                format!("0{raw}").parse::<f32>().ok()
+            } else {
+                None
+            }
+        })
+}
+
+fn format_attr_float(value: f32) -> String {
+    let mut text = format!("{value:.3}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    if text.is_empty() {
+        text.push('0');
+    }
+    text
+}
+
+/// Scale every `stroke-width` in an icon so one weight parameter changes both
+/// the base outline and its deliberate accent strokes together.
+fn scaled_svg(icon: Icon, weight: f32) -> Cow<'static, str> {
+    const MARKER: &str = "stroke-width=\"";
+    let src = icon.svg();
+    if (weight - 1.0).abs() < 0.0001 {
+        return Cow::Borrowed(src);
+    }
+    let mut out = String::with_capacity(src.len() + 24);
+    let mut rest = src;
+    while let Some(pos) = rest.find(MARKER) {
+        let value_start = pos + MARKER.len();
+        out.push_str(&rest[..value_start]);
+        let after = &rest[value_start..];
+        if let Some(end) = after.find('"') {
+            let raw = &after[..end];
+            if let Some(value) = parse_attr_float(raw) {
+                out.push_str(&format_attr_float(value * weight));
+            } else {
+                out.push_str(raw);
+            }
+            rest = &after[end..];
+        } else {
+            out.push_str(after);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
 struct Mask {
     width: u32,
     height: u32,
@@ -110,8 +190,8 @@ struct Mask {
 }
 
 pub struct IconStore {
-    trees: HashMap<Icon, Option<resvg::usvg::Tree>>,
-    masks: HashMap<(Icon, u32), Option<Mask>>,
+    trees: HashMap<(Icon, u8), Option<resvg::usvg::Tree>>,
+    masks: HashMap<(Icon, u32, u8), Option<Mask>>,
 }
 
 impl IconStore {
@@ -122,10 +202,11 @@ impl IconStore {
         }
     }
 
-    fn rasterize(&mut self, icon: Icon, size: u32) -> Option<Mask> {
-        let tree = self.trees.entry(icon).or_insert_with(|| {
+    fn rasterize(&mut self, icon: Icon, size: u32, weight_q: u8) -> Option<Mask> {
+        let tree = self.trees.entry((icon, weight_q)).or_insert_with(|| {
+            let svg = scaled_svg(icon, weight_from_key(weight_q));
             resvg::usvg::Tree::from_str(
-                icon.svg(),
+                svg.as_ref(),
                 &resvg::usvg::Options::default(),
                 &resvg::usvg::Resolvers::default(),
             )
@@ -158,8 +239,9 @@ impl IconStore {
     }
 
     /// Draw an icon centered at `(cx, cy)` in local surface coordinates.
-    /// The mask is rendered from SVG once per `(icon, size)` and cached; each
-    /// frame is a clipped premultiplied-alpha tint blit with no allocations.
+    /// The mask is rendered from SVG once per `(icon, size, weight)` and
+    /// cached; each frame is a clipped premultiplied-alpha tint blit with no
+    /// allocations.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
@@ -169,21 +251,35 @@ impl IconStore {
         cy: f32,
         size: f32,
         color: Rgba,
+        weight: f32,
         clip: Clip,
     ) {
-        if color.a == 0 || !size.is_finite() || size <= 0.0 || !cx.is_finite() || !cy.is_finite() {
+        if color.a == 0
+            || !size.is_finite()
+            || size <= 0.0
+            || !weight.is_finite()
+            || !cx.is_finite()
+            || !cy.is_finite()
+        {
             return;
         }
         let size_px = size.round().clamp(1.0, 256.0) as u32;
-        let key = (icon, size_px);
-        if !self.masks.contains_key(&key) {
-            let mask = self.rasterize(icon, size_px);
-            self.masks.insert(key, mask);
-        }
-        let Some(mask) = self.masks.get(&key).and_then(|mask| mask.as_ref()) else {
+        let weight_q = weight_key(weight);
+        let key = (icon, size_px, weight_q);
+        if let Some(existing) = self.masks.get(&key) {
+            if let Some(mask) = existing {
+                draw_mask(dst, mask, cx, cy, color, clip);
+            }
             return;
-        };
-        draw_mask(dst, mask, cx, cy, color, clip);
+        }
+        let mask = self.rasterize(icon, size_px, weight_q);
+        let visible = mask.is_some();
+        self.masks.insert(key, mask);
+        if visible {
+            if let Some(Some(mask)) = self.masks.get(&key) {
+                draw_mask(dst, mask, cx, cy, color, clip);
+            }
+        }
     }
 }
 
@@ -249,11 +345,42 @@ mod tests {
     fn every_icon_parses_and_rasterizes() {
         let mut store = IconStore::new();
         for icon in Icon::ALL {
+            for weight in [WEIGHT_LIGHT, WEIGHT_REGULAR, WEIGHT_BOLD] {
+                let q = weight_key(weight);
+                assert!(
+                    store.rasterize(icon, 24, q).is_some(),
+                    "icon {icon:?} at weight {weight} failed to rasterize"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn heavier_weight_adds_ink_even_for_filled_icons() {
+        let mut store = IconStore::new();
+        for icon in [Icon::Search, Icon::Pause, Icon::Play] {
+            let light = store
+                .rasterize(icon, 48, weight_key(WEIGHT_LIGHT))
+                .unwrap();
+            let bold = store.rasterize(icon, 48, weight_key(WEIGHT_BOLD)).unwrap();
+            let light_ink: u64 = light.alpha.iter().map(|&a| a as u64).sum();
+            let bold_ink: u64 = bold.alpha.iter().map(|&a| a as u64).sum();
             assert!(
-                store.rasterize(icon, 24).is_some(),
-                "icon {icon:?} failed to rasterize"
+                bold_ink > light_ink,
+                "icon {icon:?} did not gain coverage with weight"
             );
         }
+    }
+
+    #[test]
+    fn base_weight_keeps_svg_untouched() {
+        assert!(matches!(scaled_svg(Icon::Search, 1.0), Cow::Borrowed(_)));
+        let heavy = scaled_svg(Icon::Search, 1.5);
+        assert!(heavy.contains("stroke-width=\"2.7\""));
+        assert!(!heavy.contains("stroke-width=\"1.8\""));
+        let calculator = scaled_svg(Icon::Calculator, 1.5);
+        assert!(calculator.contains("stroke-width=\"2.7\""));
+        assert!(calculator.contains("stroke-width=\"3.9\""));
     }
 
     #[test]
@@ -267,6 +394,7 @@ mod tests {
             16.0,
             24.0,
             Rgba::new(255, 0, 0, 255),
+            WEIGHT_REGULAR,
             Some((0.0, 0.0, 16.0, 32.0)),
         );
         let data = pixmap.data();
