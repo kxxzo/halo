@@ -275,6 +275,7 @@ pub fn draw(shell: &mut Shell, layout: &Layout, full: &mut PixmapMut, damage: Bo
         p.draw_wallpaper(layout);
         timer.mark("wallpaper");
         p.draw_launcher(layout);
+        p.draw_shared_icon(layout);
         timer.mark("launcher");
         p.draw_tray_menu(layout);
         timer.mark("traymenu");
@@ -1051,41 +1052,43 @@ impl<'a> Painter<'a> {
         } else {
             WEIGHT_MEDIUM
         };
-        let icon_cx = vol.mute.x + vol.mute.w / 2.0;
-        let icon_cy = vol.mute.y + vol.mute.h / 2.0;
-        let icon_color = glyph_color.scale_alpha(alpha);
-        self.icon(
-            vol.glyph,
-            icon_cx,
-            icon_cy,
-            22.0,
-            icon_color,
-            volume_weight,
-        );
-        for (icon, wave_alpha) in [
-            (Icon::VolumeWave1, vol.waves[0]),
-            (Icon::VolumeWave2, vol.waves[1]),
-        ] {
-            if wave_alpha > 0.001 {
-                self.icon(
-                    icon,
-                    icon_cx,
-                    icon_cy,
-                    22.0,
-                    icon_color.scale_alpha(wave_alpha),
-                    volume_weight,
-                );
-            }
-        }
-        if vol.mute_opacity > 0.001 {
+        if layout.shared_icon.is_none() {
+            let icon_cx = vol.mute.x + vol.mute.w / 2.0;
+            let icon_cy = vol.mute.y + vol.mute.h / 2.0;
+            let icon_color = glyph_color.scale_alpha(alpha);
             self.icon(
-                Icon::VolumeMute,
+                vol.glyph,
                 icon_cx,
                 icon_cy,
                 22.0,
-                icon_color.scale_alpha(vol.mute_opacity),
+                icon_color,
                 volume_weight,
             );
+            for (icon, wave_alpha) in [
+                (Icon::VolumeWave1, vol.waves[0]),
+                (Icon::VolumeWave2, vol.waves[1]),
+            ] {
+                if wave_alpha > 0.001 {
+                    self.icon(
+                        icon,
+                        icon_cx,
+                        icon_cy,
+                        22.0,
+                        icon_color.scale_alpha(wave_alpha),
+                        volume_weight,
+                    );
+                }
+            }
+            if vol.mute_opacity > 0.001 {
+                self.icon(
+                    Icon::VolumeMute,
+                    icon_cx,
+                    icon_cy,
+                    22.0,
+                    icon_color.scale_alpha(vol.mute_opacity),
+                    volume_weight,
+                );
+            }
         }
         let percent_lh = self.fonts.line_height(15.0, true);
         self.text_right(
@@ -1255,6 +1258,72 @@ impl<'a> Painter<'a> {
         }
     }
 
+    fn draw_shared_icon(&mut self, layout: &Layout) {
+        let Some(icon) = &layout.shared_icon else {
+            return;
+        };
+        if icon.alpha <= 0.001 || icon.size <= 0.0 {
+            return;
+        }
+        let theme = self.theme;
+        let p = icon.progress.clamp(0.0, 1.0);
+        let search_color = if icon.search_primary {
+            theme.primary
+        } else {
+            theme.on_surface_variant
+        };
+        let volume_color = if icon.muted {
+            theme.on_surface_variant
+        } else {
+            theme.on_secondary_container
+        };
+        let base = search_color.lerp(volume_color, p);
+        let color = base.scale_alpha(icon.alpha);
+        let presence = color.a as f32 / 255.0;
+        let settle = 0.58 + 0.42 * presence.clamp(0.0, 1.0);
+        self.icons.draw_search_volume_morph(
+            &mut self.pix,
+            p,
+            icon.cx - self.ox,
+            icon.cy - self.oy,
+            icon.size,
+            color,
+            icon.search_weight * settle,
+            icon.volume_weight * settle,
+            self.clip,
+        );
+        if p > 0.001 {
+            let layer_alpha = icon.alpha * p;
+            for (glyph, wave) in [
+                (Icon::VolumeWave1, icon.waves[0]),
+                (Icon::VolumeWave2, icon.waves[1]),
+            ] {
+                let a = wave * layer_alpha;
+                if a > 0.001 {
+                    self.icon(
+                        glyph,
+                        icon.cx,
+                        icon.cy,
+                        icon.size,
+                        volume_color.scale_alpha(a),
+                        icon.volume_weight,
+                    );
+                }
+            }
+            let mute = icon.mute_opacity * layer_alpha;
+            if mute > 0.001 {
+                self.icon(
+                    Icon::VolumeMute,
+                    icon.cx,
+                    icon.cy,
+                    icon.size,
+                    volume_color.scale_alpha(mute),
+                    icon.volume_weight,
+                );
+            }
+        }
+    }
+
     fn draw_launcher_cell(&mut self, cell: &EmojiCellLayout, a: f32) {
         let mut rect = cell.rect;
         rect.y += cell.slide_y;
@@ -1365,20 +1434,22 @@ impl<'a> Painter<'a> {
         }
         if search_alpha > 0.001 {
             self.fill_rect(field, radius, theme.card().scale_alpha(search_alpha));
-            if let Some((icon, rect, primary)) = &launcher.glyph {
-                let color = if *primary {
-                    theme.primary
-                } else {
-                    theme.on_surface_variant
-                };
-                self.icon(
-                    *icon,
-                    rect.x + rect.w / 2.0,
-                    rect.y + rect.h / 2.0,
-                    25.0,
-                    color.scale_alpha(search_alpha),
-                    if *primary { WEIGHT_MEDIUM } else { WEIGHT_REGULAR },
-                );
+            if layout.shared_icon.is_none() {
+                if let Some((icon, rect, primary)) = &launcher.glyph {
+                    let color = if *primary {
+                        theme.primary
+                    } else {
+                        theme.on_surface_variant
+                    };
+                    self.icon(
+                        *icon,
+                        rect.x + rect.w / 2.0,
+                        rect.y + rect.h / 2.0,
+                        25.0,
+                        color.scale_alpha(search_alpha),
+                        if *primary { WEIGHT_MEDIUM } else { WEIGHT_REGULAR },
+                    );
+                }
             }
             if let Some(query_clip) = self.clip_to(launcher.query_clip) {
                 let saved = self.clip;

@@ -9,7 +9,7 @@ use smithay_client_toolkit::seat::keyboard::{Keysym, Modifiers};
 
 use crate::config::Config;
 use crate::hyprland::{self, HyprEvent};
-use crate::icons::{Icon, IconStore};
+use crate::icons::{Icon, IconStore, WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR};
 use tiny_skia::Pixmap;
 
 use crate::images::{DecodedImage, ImageStore};
@@ -711,6 +711,24 @@ pub struct VolumeLayout {
     pub track_hover: bool,
 }
 
+/// Shared Search <-> Volume icon state while the launcher and hover volume
+/// card swap their leading control.
+#[derive(Clone, Debug)]
+pub struct SharedIconLayout {
+    /// 0 = Search magnifier, 1 = current-volume speaker.
+    pub progress: f32,
+    pub cx: f32,
+    pub cy: f32,
+    pub size: f32,
+    pub alpha: f32,
+    pub search_weight: f32,
+    pub volume_weight: f32,
+    pub search_primary: bool,
+    pub muted: bool,
+    pub waves: [f32; 2],
+    pub mute_opacity: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct ControlLayout {
     pub rect: Rect,
@@ -874,6 +892,7 @@ pub struct Layout {
     pub notif_compact: bool,
     pub notif_overflow: bool,
     pub control_morph: f32,
+    pub shared_icon: Option<SharedIconLayout>,
     pub volume: Option<VolumeLayout>,
     pub volume_reveal: f32,
     pub media: Option<MediaLayout>,
@@ -2687,6 +2706,7 @@ impl Shell {
         self.layout_media(&mut layout, now);
         self.layout_wallpaper(&mut layout, now);
         self.layout_launcher(&mut layout, now);
+        self.layout_shared_icon(&mut layout, now);
         self.layout_tray_menu(&mut layout, now);
         self.layout_hero(&mut layout, now);
         self.layout_osd(&mut layout, now);
@@ -2925,6 +2945,81 @@ impl Shell {
         }
     }
 
+    /// Current volume glyph overlay layers (two waves and muted slash) from
+    /// the animated level. Shared by the volume card and the search/volume
+    /// morph so the target always reflects the live volume state.
+    fn volume_glyph_layers(&self, now: Instant) -> ([f32; 2], f32) {
+        let percent_value = if self.drag == Drag::Volume {
+            self.drag_value
+        } else {
+            self.anims.volume.value(now)
+        };
+        let level = if self.volume.ready && !self.volume.muted {
+            percent_value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let wave = |lo: f32, hi: f32| {
+            let t = ((level - lo) / (hi - lo)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let mute_opacity = if self.volume.ready && self.volume.muted {
+            self.anims.volume_mute.value(now).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (
+            [
+                wave(0.03, 0.22) * (1.0 - mute_opacity),
+                wave(0.30, 0.56) * (1.0 - mute_opacity),
+            ],
+            mute_opacity,
+        )
+    }
+
+    fn layout_shared_icon(&self, layout: &mut Layout, now: Instant) {
+        let Some(launcher) = &layout.launcher else {
+            return;
+        };
+        let Some((glyph, glyph_rect, primary)) = &launcher.glyph else {
+            return;
+        };
+        if *glyph != Icon::Search {
+            return;
+        }
+        let progress = layout.control_morph.clamp(0.0, 1.0);
+        let field = launcher.search_rect;
+        // Search glyph box is inset 10 px and drawn at 25 px; the volume mute
+        // button is inset 8 px and drawn at 22 px. Both are vertically centered.
+        let cx = (glyph_rect.x + glyph_rect.w / 2.0)
+            + ((field.x + 22.0) - (glyph_rect.x + glyph_rect.w / 2.0)) * progress;
+        let cy = field.y + field.h / 2.0;
+        let size = 25.0 + (22.0 - 25.0) * progress;
+        let alpha = ((1.0 - progress) + layout.volume_reveal).clamp(0.0, 1.0);
+        let (waves, mute_opacity) = self.volume_glyph_layers(now);
+        let mute_hover = self.hover_action == Some(Action::VolumeMute);
+        let volume_weight = if mute_hover {
+            WEIGHT_BOLD
+        } else if self.volume.muted {
+            WEIGHT_REGULAR
+        } else {
+            WEIGHT_MEDIUM
+        };
+        layout.shared_icon = Some(SharedIconLayout {
+            progress,
+            cx,
+            cy,
+            size,
+            alpha,
+            search_weight: if *primary { WEIGHT_MEDIUM } else { WEIGHT_REGULAR },
+            volume_weight,
+            search_primary: *primary,
+            muted: self.volume.muted,
+            waves,
+            mute_opacity,
+        });
+    }
+
     fn layout_volume(&mut self, layout: &mut Layout, now: Instant) {
         let morph = layout.control_morph;
         // Keep the row laid out while its reveal tween is still fading out
@@ -2969,24 +3064,7 @@ impl Shell {
         } else {
             format!("{}%", (percent_value * 100.0).round() as i32)
         };
-        let level = if self.volume.ready && !self.volume.muted {
-            percent_value.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let wave = |lo: f32, hi: f32| {
-            let t = ((level - lo) / (hi - lo)).clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        };
-        let mute_opacity = if self.volume.ready && self.volume.muted {
-            self.anims.volume_mute.value(now).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let waves = [
-            wave(0.03, 0.22) * (1.0 - mute_opacity),
-            wave(0.30, 0.56) * (1.0 - mute_opacity),
-        ];
+        let (waves, mute_opacity) = self.volume_glyph_layers(now);
         if morph > 0.05 && reveal > 0.05 {
             // Register the slider before the mute button so the button keeps
             // priority if the expanded slider target touches its edge.

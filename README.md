@@ -136,8 +136,10 @@ These replace the old `qs ipc call ...` bindings.
   the mute slash independently, so level and mute transitions animate smoothly
   instead of swapping icon states; the media play/pause button morphs its
   triangle into the two pause capsules through blended signed distance fields
-  rather than cross-fading two glyphs. App/theme artwork and emoji remain
-  images and color glyphs.
+  rather than cross-fading two glyphs. The shared launcher search / hover
+  volume leading icon morphs the magnifier into the live volume speaker the
+  same way, carrying the current wave and mute layers through the transition.
+  App/theme artwork and emoji remain images and color glyphs.
 - Damage tracking: each frame clears and paints only the union of the previous
   and new painted bounds (padded 3 px) and sends `wl_surface.damage_buffer` for
   that region instead of clearing and uploading the whole layer.

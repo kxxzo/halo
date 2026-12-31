@@ -186,6 +186,8 @@ pub struct IconStore {
     trees: HashMap<(Icon, u8), Option<resvg::usvg::Tree>>,
     masks: HashMap<(Icon, u32, u8), Option<Mask>>,
     morph_masks: HashMap<(u32, u8, u8), Option<Mask>>,
+    sd_fields: HashMap<(Icon, u8), Option<Vec<f32>>>,
+    shared_masks: HashMap<(u32, u8, u8, u8), Option<Mask>>,
 }
 
 impl IconStore {
@@ -194,6 +196,8 @@ impl IconStore {
             trees: HashMap::new(),
             masks: HashMap::new(),
             morph_masks: HashMap::new(),
+            sd_fields: HashMap::new(),
+            shared_masks: HashMap::new(),
         }
     }
 
@@ -399,6 +403,227 @@ impl IconStore {
     }
 }
 
+/// Resolution of the cached signed-distance fields used by the Search <->
+/// Volume glyph morph. The fields are derived from the same stroked SVG masks
+/// as static icons, so each end of the transition matches the icon set.
+const SD_RES: usize = 128;
+
+fn edt_1d(f: &[f64], d: &mut [f64], v: &mut [usize], z: &mut [f64]) {
+    let n = f.len();
+    let mut k = 0usize;
+    v[0] = 0;
+    z[0] = f64::NEG_INFINITY;
+    z[1] = f64::INFINITY;
+    for q in 1..n {
+        let mut s;
+        loop {
+            let p = v[k];
+            s = ((f[q] + (q * q) as f64) - (f[p] + (p * p) as f64))
+                / (2.0 * (q as f64 - p as f64));
+            if s <= z[k] {
+                if k == 0 {
+                    break;
+                }
+                k -= 1;
+            } else {
+                break;
+            }
+        }
+        k += 1;
+        v[k] = q;
+        z[k] = s;
+        z[k + 1] = f64::INFINITY;
+    }
+    k = 0;
+    for q in 0..n {
+        while z[k + 1] < q as f64 {
+            k += 1;
+        }
+        let p = v[k];
+        let diff = q as f64 - p as f64;
+        d[q] = diff * diff + f[p];
+    }
+}
+
+fn edt_2d(mask: &[bool], width: usize, height: usize) -> Vec<f32> {
+    let n = width * height;
+    let inf = 1.0e12f64;
+    let mut grid: Vec<f64> = mask
+        .iter()
+        .map(|&inside| if inside { 0.0 } else { inf })
+        .collect();
+    let mut row_out = vec![0.0f64; width.max(height)];
+    let mut v = vec![0usize; width.max(height)];
+    let mut z = vec![0.0f64; width.max(height) + 1];
+    for y in 0..height {
+        let row = &grid[y * width..(y + 1) * width];
+        edt_1d(row, &mut row_out[..width], &mut v[..width], &mut z[..width + 1]);
+        grid[y * width..(y + 1) * width].copy_from_slice(&row_out[..width]);
+    }
+    let mut col_in = vec![0.0f64; height];
+    let mut col_out = vec![0.0f64; height];
+    for x in 0..width {
+        for y in 0..height {
+            col_in[y] = grid[y * width + x];
+        }
+        edt_1d(&col_in, &mut col_out, &mut v[..height], &mut z[..height + 1]);
+        for y in 0..height {
+            grid[y * width + x] = col_out[y];
+        }
+    }
+    let mut out = vec![0.0f32; n];
+    for i in 0..n {
+        out[i] = grid[i].sqrt() as f32;
+    }
+    out
+}
+
+/// Convert a rasterized alpha mask into a signed distance grid in mask-pixel
+/// units (negative inside). The half-pixel bias places the zero level midway
+/// between inside and outside pixel centers.
+fn sdf_from_mask(mask: &Mask) -> Option<Vec<f32>> {
+    let w = mask.width as usize;
+    let h = mask.height as usize;
+    if w == 0 || h == 0 || mask.alpha.len() != w * h {
+        return None;
+    }
+    let inside: Vec<bool> = mask.alpha.iter().map(|&a| a >= 128).collect();
+    if !inside.iter().any(|&v| v) || inside.iter().all(|&v| v) {
+        return None;
+    }
+    let outside: Vec<bool> = inside.iter().map(|&v| !v).collect();
+    let dist_to_outside = edt_2d(&outside, w, h);
+    let dist_to_inside = edt_2d(&inside, w, h);
+    let mut field = vec![0.0f32; w * h];
+    for i in 0..w * h {
+        field[i] = if inside[i] {
+            -(dist_to_outside[i] - 0.5)
+        } else {
+            dist_to_inside[i] - 0.5
+        };
+    }
+    Some(field)
+}
+
+fn sample_sd(field: &[f32], u: f32, v: f32) -> f32 {
+    let max = SD_RES as f32 - 1.0;
+    let x = u.clamp(0.0, max);
+    let y = v.clamp(0.0, max);
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(SD_RES - 1);
+    let y1 = (y0 + 1).min(SD_RES - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let top = field[y0 * SD_RES + x0] * (1.0 - fx) + field[y0 * SD_RES + x1] * fx;
+    let bot = field[y1 * SD_RES + x0] * (1.0 - fx) + field[y1 * SD_RES + x1] * fx;
+    top * (1.0 - fy) + bot * fy
+}
+
+impl IconStore {
+    fn sd_field(&mut self, icon: Icon, weight_q: u8) -> Option<&[f32]> {
+        let key = (icon, weight_q);
+        if !self.sd_fields.contains_key(&key) {
+            let field = self
+                .rasterize(icon, SD_RES as u32, weight_q)
+                .and_then(|mask| sdf_from_mask(&mask));
+            self.sd_fields.insert(key, field);
+        }
+        self.sd_fields.get(&key).and_then(|field| field.as_deref())
+    }
+
+    fn rasterize_shared_morph(
+        &mut self,
+        size: u32,
+        search_weight_q: u8,
+        volume_weight_q: u8,
+        progress_q: u8,
+    ) -> Option<Mask> {
+        let progress = progress_q.min(32) as f32 / 32.0;
+        if self.sd_field(Icon::Search, search_weight_q).is_none() {
+            return None;
+        }
+        if self.sd_field(Icon::VolumeZero, volume_weight_q).is_none() {
+            return None;
+        }
+        let search = self.sd_fields.get(&(Icon::Search, search_weight_q))?.as_deref()?;
+        let volume = self
+            .sd_fields
+            .get(&(Icon::VolumeZero, volume_weight_q))?
+            .as_deref()?;
+        let scale_source = SD_RES as f32 / size as f32;
+        let scale_to_px = 1.0 / scale_source;
+        let mut alpha = vec![0u8; (size * size) as usize];
+        let mut any = false;
+        for py in 0..size {
+            let v = (py as f32 + 0.5) * scale_source - 0.5;
+            for px in 0..size {
+                let u = (px as f32 + 0.5) * scale_source - 0.5;
+                let ds = sample_sd(search, u, v);
+                let dv = sample_sd(volume, u, v);
+                let d = ds + (dv - ds) * progress;
+                let coverage = (0.5 - d * scale_to_px).clamp(0.0, 1.0);
+                let a = (coverage * 255.0).round() as u8;
+                if a != 0 {
+                    any = true;
+                }
+                alpha[(py * size + px) as usize] = a;
+            }
+        }
+        if !any {
+            return None;
+        }
+        Some(Mask {
+            width: size,
+            height: size,
+            alpha,
+        })
+    }
+
+    /// Morph the launcher Search magnifier into the current Volume speaker
+    /// (`progress` 0 = Search, 1 = speaker base). Both shapes are cached signed
+    /// distance fields from the stroked SVG masks; blending the fields keeps a
+    /// single clean silhouette through the transition instead of crossfading
+    /// two glyphs. Intermediate masks are cached in 1/32 progress buckets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_search_volume_morph(
+        &mut self,
+        dst: &mut PixmapMut,
+        progress: f32,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        color: Rgba,
+        search_weight: f32,
+        volume_weight: f32,
+        clip: Clip,
+    ) {
+        if color.a == 0
+            || !size.is_finite()
+            || size <= 0.0
+            || !search_weight.is_finite()
+            || !volume_weight.is_finite()
+            || !progress.is_finite()
+            || !cx.is_finite()
+            || !cy.is_finite()
+        {
+            return;
+        }
+        let size_px = size.round().clamp(1.0, 256.0) as u32;
+        let swq = weight_key(search_weight);
+        let vwq = weight_key(volume_weight);
+        let pq = (progress.clamp(0.0, 1.0) * 32.0).round() as u8;
+        let key = (size_px, swq, vwq, pq);
+        if !self.shared_masks.contains_key(&key) {
+            let mask = self.rasterize_shared_morph(size_px, swq, vwq, pq);
+            self.shared_masks.insert(key, mask);
+        }
+        if let Some(Some(mask)) = self.shared_masks.get(&key) {
+            draw_mask(dst, mask, cx, cy, color, clip);
+        }
+    }
+}
+
 fn draw_mask(dst: &mut PixmapMut, mask: &Mask, cx: f32, cy: f32, color: Rgba, clip: Clip) {
     if mask.width == 0 || mask.height == 0 {
         return;
@@ -532,6 +757,32 @@ mod tests {
         let x = (cx * mask.width as f32 / 48.0) as u32;
         let y = (cy * mask.height as f32 / 48.0) as u32;
         mask.alpha[(y * mask.width + x) as usize]
+    }
+
+    #[test]
+    fn search_volume_morph_matches_both_static_endpoints() {
+        let mut store = IconStore::new();
+        let sw = weight_key(WEIGHT_REGULAR);
+        let vw = weight_key(WEIGHT_MEDIUM);
+        let search_ref = store.rasterize(Icon::Search, 25, sw).unwrap();
+        let volume_ref = store.rasterize(Icon::VolumeZero, 22, vw).unwrap();
+        let play = store
+            .rasterize_shared_morph(25, sw, vw, 0)
+            .unwrap();
+        assert!(ink(&play) > 0);
+        assert_ne!(ink(&play), ink(&search_ref));
+        let volume = store.rasterize_shared_morph(22, sw, vw, 32).unwrap();
+        assert!(ink(&volume) > 0);
+        // The SDF rasterization is derived from the 128 px mask of the same
+        // stroked SVG, so the endpoint coverage stays within a few percent.
+        let a = ink(&play) as f64;
+        let b = ink(&search_ref) as f64;
+        assert!((a - b).abs() / b.max(1.0) < 0.2, "play mismatch {a} vs {b}");
+        let c = ink(&volume) as f64;
+        let d = ink(&volume_ref) as f64;
+        assert!((c - d).abs() / d.max(1.0) < 0.2, "volume mismatch {c} vs {d}");
+        let mid = store.rasterize_shared_morph(25, sw, vw, 16).unwrap();
+        assert!(ink(&mid) > 0);
     }
 
     #[test]
