@@ -697,7 +697,7 @@ pub struct VolumeLayout {
     pub mute: Rect,
     pub glyph: Icon,
     /// Independent volume wave layer opacities, easing between level states.
-    pub waves: [f32; 3],
+    pub waves: [f32; 2],
     /// Muted slash opacity.
     pub mute_opacity: f32,
     pub percent: String,
@@ -2973,8 +2973,7 @@ impl Shell {
         };
         let waves = [
             wave(0.03, 0.22) * (1.0 - mute_opacity),
-            wave(0.28, 0.46) * (1.0 - mute_opacity),
-            wave(0.60, 0.78) * (1.0 - mute_opacity),
+            wave(0.30, 0.56) * (1.0 - mute_opacity),
         ];
         if morph > 0.05 && reveal > 0.05 {
             // Register the slider before the mute button so the button keeps

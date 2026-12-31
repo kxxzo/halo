@@ -39,7 +39,6 @@ pub enum Icon {
     VolumeZero,
     VolumeWave1,
     VolumeWave2,
-    VolumeWave3,
     VolumeMute,
     Previous,
     Play,
@@ -55,7 +54,7 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 27] = [
+    pub const ALL: [Icon; 26] = [
         Icon::Search,
         Icon::ChevronRight,
         Icon::Calculator,
@@ -71,7 +70,6 @@ impl Icon {
         Icon::VolumeZero,
         Icon::VolumeWave1,
         Icon::VolumeWave2,
-        Icon::VolumeWave3,
         Icon::VolumeMute,
         Icon::Previous,
         Icon::Play,
@@ -102,7 +100,6 @@ impl Icon {
             Icon::VolumeZero => include_str!("../assets/icons/volume-zero.svg"),
             Icon::VolumeWave1 => include_str!("../assets/icons/volume-wave1.svg"),
             Icon::VolumeWave2 => include_str!("../assets/icons/volume-wave2.svg"),
-            Icon::VolumeWave3 => include_str!("../assets/icons/volume-wave3.svg"),
             Icon::VolumeMute => include_str!("../assets/icons/volume-mute.svg"),
             Icon::Previous => include_str!("../assets/icons/previous.svg"),
             Icon::Play => include_str!("../assets/icons/play.svg"),
@@ -384,7 +381,6 @@ mod tests {
             Icon::VolumeZero,
             Icon::VolumeWave1,
             Icon::VolumeWave2,
-            Icon::VolumeWave3,
             Icon::VolumeMute,
         ] {
             assert!(!icon.svg().contains("fill=\"none\""));

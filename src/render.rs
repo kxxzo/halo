@@ -1065,7 +1065,6 @@ impl<'a> Painter<'a> {
         for (icon, wave_alpha) in [
             (Icon::VolumeWave1, vol.waves[0]),
             (Icon::VolumeWave2, vol.waves[1]),
-            (Icon::VolumeWave3, vol.waves[2]),
         ] {
             if wave_alpha > 0.001 {
                 self.icon(
