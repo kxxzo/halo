@@ -563,6 +563,8 @@ pub struct Anims {
     pub media_progress: Spring,
     /// Paused artwork desaturation/darkening, animated on play-state changes.
     pub media_dim: Spring,
+    /// Play button glyph blend (0 play, 1 pause), eased on state changes.
+    pub media_play: Spring,
 }
 
 impl Anims {
@@ -592,6 +594,7 @@ impl Anims {
             volume_mute: Spring::opacity(0.0),
             media_progress: Spring::selection(0.0),
             media_dim: Spring::opacity(0.0),
+            media_play: Spring::selection(0.0),
         }
     }
 
@@ -627,6 +630,7 @@ impl Anims {
         self.volume_mute.step(now);
         self.media_progress.step(now);
         self.media_dim.step(now);
+        self.media_play.step(now);
     }
 
     fn active(&self, now: Instant) -> bool {
@@ -654,6 +658,7 @@ impl Anims {
             || self.volume_mute.active(now)
             || self.media_progress.active(now)
             || self.media_dim.active(now)
+            || self.media_play.active(now)
     }
 }
 
@@ -734,6 +739,8 @@ pub struct MediaLayout {
     pub can_seek: bool,
     pub seek_hover: bool,
     pub controls: Vec<ControlLayout>,
+    /// Play/pause glyph blend (0 = play, 1 = pause).
+    pub play_progress: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -2593,6 +2600,11 @@ impl Shell {
         self.anims
             .media_dim
             .set(if dimmed { 1.0 } else { 0.0 }, self.motion(220.0), now);
+        self.anims.media_play.set(
+            if media.playing { 1.0 } else { 0.0 },
+            self.motion(180.0),
+            now,
+        );
         if self.drag == Drag::None {
             self.anims.volume.set(
                 if self.volume.muted { 0.0 } else { self.volume.volume },
@@ -3108,6 +3120,7 @@ impl Shell {
             can_seek: mv.can_seek,
             seek_hover: self.hover_action == Some(Action::MediaSeek),
             controls,
+            play_progress: self.anims.media_play.value(now).clamp(0.0, 1.0),
         });
     }
 

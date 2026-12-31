@@ -1196,14 +1196,42 @@ impl<'a> Painter<'a> {
                 } else {
                     WEIGHT_REGULAR
                 };
-                self.icon(
-                    control.glyph,
-                    cx,
-                    cy,
-                    control.size + 2.0,
-                    color.scale_alpha(a),
-                    weight,
-                );
+                if matches!(control.glyph, Icon::Play | Icon::Pause) {
+                    // Crossfade play <-> pause using the animated blend; each
+                    // glyph also thins as it fades through the shared weight
+                    // coupling, so the toggle reads as a soft morph.
+                    let p = media.play_progress.clamp(0.0, 1.0);
+                    let play_a = 1.0 - p;
+                    if play_a > 0.001 {
+                        self.icon(
+                            Icon::Play,
+                            cx,
+                            cy,
+                            control.size + 2.0,
+                            color.scale_alpha(a * play_a),
+                            weight,
+                        );
+                    }
+                    if p > 0.001 {
+                        self.icon(
+                            Icon::Pause,
+                            cx,
+                            cy,
+                            control.size + 2.0,
+                            color.scale_alpha(a * p),
+                            weight,
+                        );
+                    }
+                } else {
+                    self.icon(
+                        control.glyph,
+                        cx,
+                        cy,
+                        control.size + 2.0,
+                        color.scale_alpha(a),
+                        weight,
+                    );
+                }
             } else {
                 if control.hovered && control.enabled {
                     self.fill_rect(
