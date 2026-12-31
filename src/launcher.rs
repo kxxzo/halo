@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::icons::Icon;
 use crate::notifications::format_received_time;
 
 const MAX_QUERY_BYTES: usize = 8192;
@@ -59,11 +60,17 @@ pub enum EntryKind {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum EntryIcon {
+    Svg(Icon),
+    Emoji(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub kind: EntryKind,
     pub name: String,
     pub generic: String,
-    pub glyph: String,
+    pub glyph: EntryIcon,
     pub value: String,
     pub app_index: Option<usize>,
     /// Index into `Launcher::clipboard` for clipboard rows.
@@ -177,7 +184,7 @@ pub fn copy_time_suffix(copied_at: Option<i64>) -> String {
 
 pub struct LaunchSplash {
     pub icon: String,
-    pub glyph: String,
+    pub glyph: Option<Icon>,
     pub origin: (f32, f32),
     pub started: std::time::Instant,
 }
@@ -1008,7 +1015,7 @@ impl Launcher {
                     kind: EntryKind::App,
                     name: app.name.clone(),
                     generic: app.generic_lower.clone(),
-                    glyph: "\u{f009}".to_string(),
+                    glyph: EntryIcon::Svg(Icon::Apps),
                     value: String::new(),
                     app_index: Some(idx),
                     clipboard_index: None,
@@ -1042,7 +1049,7 @@ impl Launcher {
                     kind: EntryKind::Calc,
                     name: value.clone(),
                     generic: format!("Press Enter to copy  ·  {lower}"),
-                    glyph: "=".into(),
+                    glyph: EntryIcon::Svg(Icon::Equals),
                     value,
                     app_index: None,
                     clipboard_index: None,
@@ -1112,9 +1119,9 @@ impl Launcher {
                     app.icon.clone()
                 };
                 let glyph = if icon.is_empty() {
-                    "\u{f009}".to_string()
+                    Some(Icon::Apps)
                 } else {
-                    String::new()
+                    None
                 };
                 self.splash = Some(LaunchSplash {
                     icon,
@@ -1154,7 +1161,7 @@ fn builtin_commands() -> Vec<Entry> {
             kind: EntryKind::MenuCalc,
             name: "Calculator".into(),
             generic: "Evaluate an expression".into(),
-            glyph: "\u{f1ec}".into(),
+            glyph: EntryIcon::Svg(Icon::Calculator),
             value: String::new(),
             app_index: None,
             clipboard_index: None,
@@ -1164,7 +1171,7 @@ fn builtin_commands() -> Vec<Entry> {
             kind: EntryKind::MenuEmoji,
             name: "Emoji picker".into(),
             generic: "Search and copy an emoji".into(),
-            glyph: "\u{f118}".into(),
+            glyph: EntryIcon::Svg(Icon::Smile),
             value: String::new(),
             app_index: None,
             clipboard_index: None,
@@ -1174,7 +1181,7 @@ fn builtin_commands() -> Vec<Entry> {
             kind: EntryKind::MenuClipboard,
             name: "Clipboard".into(),
             generic: "Search and copy clipboard history".into(),
-            glyph: "\u{f0c5}".into(),
+            glyph: EntryIcon::Svg(Icon::Clipboard),
             value: String::new(),
             app_index: None,
             clipboard_index: None,
@@ -1184,7 +1191,7 @@ fn builtin_commands() -> Vec<Entry> {
             kind: EntryKind::Shutdown,
             name: "Shutdown".into(),
             generic: "Power off the computer".into(),
-            glyph: "\u{f011}".into(),
+            glyph: EntryIcon::Svg(Icon::Power),
             value: String::new(),
             app_index: None,
             clipboard_index: None,
@@ -1194,7 +1201,7 @@ fn builtin_commands() -> Vec<Entry> {
             kind: EntryKind::Reboot,
             name: "Reboot".into(),
             generic: "Restart the computer".into(),
-            glyph: "\u{f021}".into(),
+            glyph: EntryIcon::Svg(Icon::Restart),
             value: String::new(),
             app_index: None,
             clipboard_index: None,
@@ -1241,7 +1248,7 @@ fn emoji_results(data: &[EmojiEntry], raw: &str) -> Vec<Entry> {
                 kind: EntryKind::Emoji,
                 name: item.name.clone(),
                 generic: String::new(),
-                glyph: item.emoji.clone(),
+                glyph: EntryIcon::Emoji(item.emoji.clone()),
                 value: item.emoji.clone(),
                 app_index: None,
                 clipboard_index: None,
@@ -1274,7 +1281,7 @@ fn clipboard_results(data: &[ClipboardItem], raw: &str) -> Vec<Entry> {
                     kind: EntryKind::Clipboard,
                     name: clipboard_preview(text),
                     generic: format!("{base}{}", copy_time_suffix(*copied_at)),
-                    glyph: "\u{f0c5}".into(),
+                    glyph: EntryIcon::Svg(Icon::Clipboard),
                     value: text.clone(),
                     app_index: None,
                     clipboard_index: Some(index),
@@ -1311,7 +1318,7 @@ fn clipboard_results(data: &[ClipboardItem], raw: &str) -> Vec<Entry> {
                     kind: EntryKind::ClipboardImage,
                     name,
                     generic,
-                    glyph: "\u{f0c5}".into(),
+                    glyph: EntryIcon::Svg(Icon::Clipboard),
                     value,
                     app_index: None,
                     clipboard_index: Some(index),
@@ -2435,7 +2442,7 @@ mod tests {
             kind: EntryKind::App,
             name: name.to_string(),
             generic: String::new(),
-            glyph: String::new(),
+            glyph: EntryIcon::Svg(Icon::Apps),
             value: String::new(),
             app_index: None,
             clipboard_index: None,

@@ -122,8 +122,11 @@ These replace the old `qs ipc call ...` bindings.
   tray/volume controls, a filled primary play button, an inverse-surface
   snackbar, and non-linear M3 standard easing. Compact shell geometry is kept
   intact: abstract morphing workspace shapes (no labels), compact media
-  metrics, the original trash-tab notification close zone, and glyphs centred
-  on their ink bounds rather than the font line box.
+  metrics, and the original trash-tab notification close zone. All built-in
+  interface icons are embedded SVG assets (`assets/icons`), rasterized once per
+  icon and pixel size into cached alpha masks and tinted directly into the frame
+  with premultiplied alpha, so no SVG parsing or resvg work happens per frame;
+  app/theme artwork and emoji remain images and color glyphs.
 - Damage tracking: each frame clears and paints only the union of the previous
   and new painted bounds (padded 3 px) and sends `wl_surface.damage_buffer` for
   that region instead of clearing and uploading the whole layer.

@@ -9,10 +9,11 @@ use smithay_client_toolkit::seat::keyboard::{Keysym, Modifiers};
 
 use crate::config::Config;
 use crate::hyprland::{self, HyprEvent};
+use crate::icons::{Icon, IconStore};
 use tiny_skia::Pixmap;
 
 use crate::images::{DecodedImage, ImageStore};
-use crate::launcher::{EntryKind, Launcher, Mode};
+use crate::launcher::{EntryIcon, EntryKind, Launcher, Mode};
 use crate::media::{self, MpdState, MprisState};
 use crate::notifications::{ImageRef, Notification, NotifShared};
 use crate::text::FontSet;
@@ -689,7 +690,7 @@ pub struct VolumeLayout {
     pub radius: f32,
     pub track: Rect,
     pub mute: Rect,
-    pub glyph: String,
+    pub glyph: Icon,
     pub percent: String,
     pub muted: bool,
     pub display: f32,
@@ -699,7 +700,7 @@ pub struct VolumeLayout {
 #[derive(Clone, Debug)]
 pub struct ControlLayout {
     pub rect: Rect,
-    pub glyph: String,
+    pub glyph: Icon,
     pub size: f32,
     pub enabled: bool,
     pub hovered: bool,
@@ -732,12 +733,11 @@ pub struct RowLayout {
     pub icon_rect: Rect,
     pub name: String,
     pub generic: String,
-    pub glyph: String,
+    pub glyph: EntryIcon,
     pub icon: Option<String>,
     pub image: bool,
     pub selected: bool,
     pub confirming: bool,
-    pub emoji: bool,
     /// Clipboard rows get a compact per-item delete button.
     pub delete: Option<Rect>,
     pub delete_hover: bool,
@@ -785,7 +785,7 @@ pub struct LauncherLayout {
     pub caret: Option<Rect>,
     pub placeholder: String,
     pub query: String,
-    pub glyph: Option<(String, Rect, bool)>,
+    pub glyph: Option<(Icon, Rect, bool)>,
     pub calc: Option<(String, Rect, bool)>,
     /// Name of the selected emoji, shown as a trailing field label.
     pub emoji_name: Option<(String, Rect)>,
@@ -802,7 +802,7 @@ pub struct LauncherLayout {
     pub emoji_grid: Vec<EmojiCellLayout>,
     pub scroll_thumb: Option<Rect>,
     pub empty_hint: Option<(String, Rect)>,
-    pub splash: Option<(Rect, String, Option<String>)>,
+    pub splash: Option<(Rect, Option<Icon>, Option<String>)>,
     pub reveal: f32,
 }
 
@@ -912,6 +912,7 @@ pub struct Shell {
     pub theme: Theme,
     pub fonts: FontSet,
     pub images: ImageStore,
+    pub icons: IconStore,
     /// Scratch surface for the fading notification list. Reused across frames
     /// so the overflow path does not allocate on every paint.
     pub notif_buf: Option<Pixmap>,
@@ -1110,6 +1111,7 @@ impl Shell {
             theme,
             fonts,
             images,
+            icons: IconStore::new(),
             notif_buf: None,
             volume_mask_buf: Vec::new(),
             notif_wrap_cache: RefCell::new(HashMap::new()),
@@ -2938,19 +2940,19 @@ impl Shell {
             format!("{}%", (percent_value * 100.0).round() as i32)
         };
         let glyph = if !self.volume.ready {
-            "\u{f0581}".to_string()
+            Icon::VolumeZero
         } else if self.volume.muted {
-            "\u{f0e08}".to_string()
+            Icon::VolumeMute
         } else {
             let p = (percent_value * 100.0).round() as i32;
             if p == 0 {
-                "\u{f0581}".to_string()
+                Icon::VolumeZero
             } else if p < 34 {
-                "\u{f057f}".to_string()
+                Icon::VolumeLow
             } else if p < 67 {
-                "\u{f0580}".to_string()
+                Icon::VolumeMedium
             } else {
-                "\u{f057e}".to_string()
+                Icon::VolumeHigh
             }
         };
         if morph > 0.05 && reveal > 0.05 {
@@ -3027,15 +3029,15 @@ impl Shell {
         };
         let mut controls = Vec::new();
         let buttons = [
-            (Action::MediaPrevious, "\u{f048}", 18.0, mv.can_previous, false),
+            (Action::MediaPrevious, Icon::Previous, 18.0, mv.can_previous, false),
             (
                 Action::MediaPlay,
-                if mv.playing { "\u{f04c}" } else { "\u{f04b}" },
+                if mv.playing { Icon::Pause } else { Icon::Play },
                 20.0,
                 mv.can_toggle,
                 true,
             ),
-            (Action::MediaNext, "\u{f051}", 18.0, mv.can_next, false),
+            (Action::MediaNext, Icon::Next, 18.0, mv.can_next, false),
         ];
         let gap = 20.0;
         let box_w = 44.0;
@@ -3055,7 +3057,7 @@ impl Shell {
             }
             controls.push(ControlLayout {
                 rect,
-                glyph: glyph.to_string(),
+                glyph,
                 size,
                 enabled,
                 hovered,
@@ -3286,11 +3288,11 @@ impl Shell {
         let active = self.surface == Surface::Launcher;
         let mode = self.launcher.mode;
         let leading = match mode {
-            Mode::Normal => ("\u{f002}", false),
-            Mode::Menu => ("\u{f105}", true),
-            Mode::Calc => ("\u{f1ec}", true),
-            Mode::Emoji => ("\u{f118}", true),
-            Mode::Clipboard => ("\u{f0c5}", true),
+            Mode::Normal => (Icon::Search, false),
+            Mode::Menu => (Icon::ChevronRight, true),
+            Mode::Calc => (Icon::Calculator, true),
+            Mode::Emoji => (Icon::Smile, true),
+            Mode::Clipboard => (Icon::Clipboard, true),
         };
         let glyph_rect = Rect::new(
             field.x + 10.0,
@@ -3298,7 +3300,7 @@ impl Shell {
             28.0,
             28.0,
         );
-        let glyph = Some((leading.0.to_string(), glyph_rect, leading.1));
+        let glyph = Some((leading.0, glyph_rect, leading.1));
         let text_x = glyph_rect.right() + 8.0;
         let text_right = field.right() - 14.0;
         let calc = if mode == Mode::Calc {
@@ -3449,11 +3451,15 @@ impl Shell {
                             action: Action::LauncherRow(i),
                         });
                     }
+                    let emoji = match &entry.glyph {
+                        EntryIcon::Emoji(emoji) => emoji.clone(),
+                        EntryIcon::Svg(_) => String::new(),
+                    };
                     let local = emoji_grid.len();
                     emoji_grid.push(EmojiCellLayout {
                         rect,
-                        key: entry.glyph.clone(),
-                        emoji: entry.glyph.clone(),
+                        key: emoji.clone(),
+                        emoji,
                         selected: self.launcher.selected == i,
                         alpha: stagger_alpha(reveal, local, 0.02),
                         slide_y: 0.0,
@@ -3539,7 +3545,6 @@ impl Shell {
                         image,
                         selected: self.launcher.selected == i,
                         confirming,
-                        emoji: entry.kind == EntryKind::Emoji,
                         delete,
                         delete_hover: self.hover_action == Some(Action::LauncherDelete(i)),
                         alpha: stagger_alpha(reveal, i, 0.06),
@@ -3826,7 +3831,7 @@ impl Shell {
             let y = s.origin.1 + (target.1 - s.origin.1) * ease - size * ease / 2.0;
             (
                 Rect::new(x, y, size * ease, size * ease),
-                s.glyph.clone(),
+                s.glyph,
                 if s.icon.is_empty() { None } else { Some(s.icon.clone()) },
             )
         });

@@ -1,6 +1,7 @@
 mod config;
 mod gl;
 mod hyprland;
+mod icons;
 mod images;
 mod ipc;
 mod launcher;

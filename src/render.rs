@@ -1,6 +1,8 @@
 use tiny_skia::{Pixmap, PixmapMut};
 
+use crate::icons::{Icon, IconStore};
 use crate::images;
+use crate::launcher::EntryIcon;
 use crate::state::{
     Action, CardLayout, EmojiCellLayout, Layout, Rect, RowLayout, Shell, BOTTOM_INSET, CARD_PAD,
     CARD_RADIUS, CLOCK_PX, CLOSE_ZONE, DATE_PX, EMPTY_HINT_HEIGHT, GAP, INSET, MEDIA_ARTIST_PX,
@@ -211,6 +213,7 @@ pub fn draw(shell: &mut Shell, layout: &Layout, full: &mut PixmapMut, damage: Bo
                 .expect("surface buffer is at least one pixel"),
             fonts: &mut shell.fonts,
             images: &mut shell.images,
+            icons: &mut shell.icons,
             theme,
             ox: 0.0,
             oy: 0.0,
@@ -402,6 +405,7 @@ struct Painter<'a> {
     pix: PixmapMut<'a>,
     fonts: &'a mut FontSet,
     images: &'a mut crate::images::ImageStore,
+    icons: &'a mut IconStore,
     theme: Theme,
     ox: f32,
     oy: f32,
@@ -534,21 +538,15 @@ impl<'a> Painter<'a> {
             .draw_emoji_center(&mut self.pix, text, cx, cy, px, color, alpha);
     }
 
-    /// Centre an icon glyph on its ink bounds. Falls back to line-box text
-    /// centring if the font has no outline for the glyph.
-    fn glyph(&mut self, text: &str, cx: f32, cy: f32, px: f32, color: Rgba, bold: bool) {
+    /// Draw a built-in SVG icon, tinted with `color` and centered on `(cx, cy)`.
+    fn icon(&mut self, icon: Icon, cx: f32, cy: f32, size: f32, color: Rgba) {
         if color.a == 0 {
             return;
         }
         let cx = cx - self.ox;
         let cy = cy - self.oy;
-        if !self
-            .fonts
-            .draw_glyph_center(&mut self.pix, text, cx, cy, px, color, bold)
-        {
-            self.fonts
-                .draw_text_center(&mut self.pix, text, cx, cy, px, color, bold);
-        }
+        self.icons
+            .draw(&mut self.pix, icon, cx, cy, size, color, self.clip);
     }
 
     fn text_right(&mut self, text: &str, right: f32, top: f32, px: f32, color: Rgba, bold: bool) {
@@ -601,7 +599,7 @@ impl<'a> Painter<'a> {
         self.text(&clipped, cx - w / 2.0, top, px, color, bold);
     }
 
-    fn icon(&mut self, name: &str, rect: Rect, target: u32, alpha: f32) {
+    fn app_icon(&mut self, name: &str, rect: Rect, target: u32, alpha: f32) {
         if name.is_empty() || alpha <= 0.001 {
             return;
         }
@@ -619,8 +617,8 @@ impl<'a> Painter<'a> {
     }
 
     /// Draw a notification icon/attachment. Returns whether an image was
-    /// actually available so callers can fall back to a glyph instead of
-    /// leaving an empty slot when a theme icon name cannot be resolved.
+    /// actually available so callers can fall back to a built-in icon instead
+    /// of leaving an empty slot when a theme icon name cannot be resolved.
     fn image_ref(
         &mut self,
         image: &crate::notifications::ImageRef,
@@ -764,13 +762,12 @@ impl<'a> Painter<'a> {
                 12.0,
                 theme.secondary_container.scale_alpha(alpha),
             );
-            self.glyph(
-                "\u{f0f3}",
+            self.icon(
+                Icon::Bell,
                 cx,
                 badge.y + badge.h / 2.0,
-                12.0,
+                14.0,
                 theme.on_secondary_container.scale_alpha(alpha),
-                true,
             );
             self.text_center(
                 "No notifications",
@@ -846,6 +843,7 @@ impl<'a> Painter<'a> {
                 pix: sub,
                 fonts: self.fonts,
                 images: self.images,
+                icons: self.icons,
                 theme,
                 ox: x0 as f32,
                 oy: y0 as f32,
@@ -903,13 +901,12 @@ impl<'a> Painter<'a> {
             drew_icon = self.image_ref(icon, icon_rect, 18, alpha, 8.0);
         }
         if !drew_icon {
-            self.glyph(
-                "\u{f0f3}",
+            self.icon(
+                Icon::Bell,
                 icon_cx,
                 icon_cy,
-                13.0,
+                15.0,
                 theme.on_secondary_container.scale_alpha(alpha),
-                true,
             );
         }
         let title_x = rect.x + pad + NOTIF_ICON + 8.0;
@@ -975,13 +972,12 @@ impl<'a> Painter<'a> {
         } else {
             theme.on_surface_variant
         };
-        self.glyph(
-            "\u{f00d}",
+        self.icon(
+            Icon::Close,
             close.x + close.w / 2.0,
             close.y + close.h / 2.0,
-            13.0,
+            15.0,
             color.scale_alpha(alpha),
-            true,
         );
     }
 
@@ -1026,13 +1022,12 @@ impl<'a> Painter<'a> {
         } else {
             theme.on_secondary_container
         };
-        self.glyph(
-            &vol.glyph,
+        self.icon(
+            vol.glyph,
             vol.mute.x + vol.mute.w / 2.0,
             vol.mute.y + vol.mute.h / 2.0,
-            16.0,
+            18.0,
             glyph_color.scale_alpha(alpha),
-            true,
         );
         let percent_lh = self.fonts.line_height(15.0, true);
         self.text_right(
@@ -1134,13 +1129,12 @@ impl<'a> Painter<'a> {
                 } else {
                     theme.on_surface_variant
                 };
-                self.glyph(
-                    &control.glyph,
+                self.icon(
+                    control.glyph,
                     cx,
                     cy,
-                    control.size,
+                    control.size + 2.0,
                     color.scale_alpha(a),
-                    true,
                 );
             } else {
                 if control.hovered && control.enabled {
@@ -1155,13 +1149,12 @@ impl<'a> Painter<'a> {
                 } else {
                     theme.on_surface.scale_alpha(0.55)
                 };
-                self.glyph(
-                    &control.glyph,
+                self.icon(
+                    control.glyph,
                     cx,
                     cy,
-                    control.size,
+                    control.size + 2.0,
                     color.scale_alpha(a),
-                    true,
                 );
             }
         }
@@ -1277,19 +1270,18 @@ impl<'a> Painter<'a> {
         }
         if search_alpha > 0.001 {
             self.fill_rect(field, radius, theme.card().scale_alpha(search_alpha));
-            if let Some((glyph, rect, primary)) = &launcher.glyph {
+            if let Some((icon, rect, primary)) = &launcher.glyph {
                 let color = if *primary {
                     theme.primary
                 } else {
                     theme.on_surface_variant
                 };
-                self.glyph(
-                    glyph,
+                self.icon(
+                    *icon,
                     rect.x + rect.w / 2.0,
                     rect.y + rect.h / 2.0,
-                    18.0,
+                    20.0,
                     color.scale_alpha(search_alpha),
-                    true,
                 );
             }
             if let Some(query_clip) = self.clip_to(launcher.query_clip) {
@@ -1407,14 +1399,13 @@ impl<'a> Painter<'a> {
                         self.clip,
                     );
                 }
-            } else {
-                self.glyph(
-                    glyph,
+            } else if let Some(glyph) = glyph {
+                self.icon(
+                    *glyph,
                     rect.x + rect.w / 2.0,
                     rect.y + rect.h / 2.0,
-                    rect.w * 0.58,
+                    rect.w * 0.72,
                     theme.primary,
-                    true,
                 );
             }
         }
@@ -1471,29 +1462,26 @@ impl<'a> Painter<'a> {
                 theme.on_surface
             }
             .scale_alpha(alpha);
-            let glyph = if row.glyph.is_empty() {
-                "\u{f009}"
-            } else {
-                row.glyph.as_str()
-            };
-            if row.emoji {
-                self.text_emoji_center(
-                    glyph,
-                    icon_rect.x + icon_rect.w / 2.0,
-                    icon_rect.y + icon_rect.h / 2.0,
-                    32.0,
-                    color,
-                    alpha,
-                );
-            } else {
-                self.glyph(
-                    glyph,
-                    icon_rect.x + icon_rect.w / 2.0,
-                    icon_rect.y + icon_rect.h / 2.0,
-                    if row.image { 22.0 } else { 18.0 },
-                    color,
-                    true,
-                );
+            match &row.glyph {
+                EntryIcon::Emoji(emoji) => {
+                    self.text_emoji_center(
+                        emoji,
+                        icon_rect.x + icon_rect.w / 2.0,
+                        icon_rect.y + icon_rect.h / 2.0,
+                        32.0,
+                        color,
+                        alpha,
+                    );
+                }
+                EntryIcon::Svg(icon) => {
+                    self.icon(
+                        *icon,
+                        icon_rect.x + icon_rect.w / 2.0,
+                        icon_rect.y + icon_rect.h / 2.0,
+                        if row.image { 24.0 } else { 20.0 },
+                        color,
+                    );
+                }
             }
         }
         let text_x = icon_rect.right() + 12.0;
@@ -1543,13 +1531,12 @@ impl<'a> Painter<'a> {
             } else {
                 theme.on_surface_variant
             };
-            self.glyph(
-                "\u{f00d}",
+            self.icon(
+                Icon::Trash,
                 del.x + del.w / 2.0,
                 del.y + del.h / 2.0,
-                13.0,
+                16.0,
                 color.scale_alpha(alpha),
-                true,
             );
         }
     }
@@ -1603,29 +1590,28 @@ impl<'a> Painter<'a> {
             let state_alpha = alpha * if row.enabled { 1.0 } else { 0.38 };
             if row.checkable {
                 // Checkbox / radio control: unchecked outline, checked or
-                // partial primary glyph. Respect the app's toggle-type.
-                let (glyph, color) = if row.radio {
+                // partial primary icon. Respect the app's toggle-type.
+                let (icon, color) = if row.radio {
                     (
-                        if row.checked { "\u{f192}" } else { "\u{f10c}" },
+                        if row.checked { Icon::RadioChecked } else { Icon::Radio },
                         if row.checked { theme.primary } else { theme.on_surface_variant },
                     )
                 } else if row.partial {
-                    ("\u{f147}", theme.primary)
+                    (Icon::CheckboxPartial, theme.primary)
                 } else if row.checked {
-                    ("\u{f14a}", theme.primary)
+                    (Icon::CheckboxChecked, theme.primary)
                 } else {
-                    ("\u{f096}", theme.on_surface_variant)
+                    (Icon::Checkbox, theme.on_surface_variant)
                 };
-                self.glyph(
-                    glyph,
+                self.icon(
+                    icon,
                     lead.x + lead.w / 2.0,
                     lead.y + lead.h / 2.0,
-                    14.0,
+                    16.0,
                     color.scale_alpha(state_alpha),
-                    false,
                 );
             } else if let Some(icon) = &row.icon {
-                self.icon(icon, lead, 16, state_alpha);
+                self.app_icon(icon, lead, 16, state_alpha);
             }
             // Missing icons still leave the label on the same indented grid;
             // never invent an icon or separator for the owning app.
@@ -1648,13 +1634,12 @@ impl<'a> Painter<'a> {
                 true,
             );
             if row.submenu {
-                self.glyph(
-                    "\u{f105}",
+                self.icon(
+                    Icon::ChevronRight,
                     chevron_x,
                     row.rect.y + row.rect.h / 2.0,
-                    13.0,
+                    15.0,
                     theme.on_surface_variant.scale_alpha(state_alpha),
-                    true,
                 );
             }
         }
@@ -1771,13 +1756,12 @@ impl<'a> Painter<'a> {
         }
         if !drew {
             self.fill_rect(rect, radius, theme.card());
-            self.glyph(
-                "\u{f001}",
+            self.icon(
+                Icon::Music,
                 rect.x + rect.w / 2.0,
                 rect.y + rect.h / 2.0,
-                (rect.h * 0.38).round().max(10.0),
+                (rect.h * 0.46).round().max(12.0),
                 theme.on_surface_variant,
-                true,
             );
         }
     }
@@ -1801,13 +1785,12 @@ impl<'a> Painter<'a> {
         if hover {
             self.fill_rect(rect, radius, theme.hover().scale_alpha(alpha));
         }
-        self.glyph(
-            "\u{f00d}",
+        self.icon(
+            Icon::Close,
             rect.x + rect.w / 2.0,
             rect.y + rect.h / 2.0,
-            14.0,
+            16.0,
             theme.on_secondary_container.scale_alpha(alpha),
-            true,
         );
     }
 }
