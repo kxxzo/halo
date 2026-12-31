@@ -185,6 +185,7 @@ struct Mask {
 pub struct IconStore {
     trees: HashMap<(Icon, u8), Option<resvg::usvg::Tree>>,
     masks: HashMap<(Icon, u32, u8), Option<Mask>>,
+    morph_masks: HashMap<(u32, u8, u8), Option<Mask>>,
 }
 
 impl IconStore {
@@ -192,6 +193,7 @@ impl IconStore {
         Self {
             trees: HashMap::new(),
             masks: HashMap::new(),
+            morph_masks: HashMap::new(),
         }
     }
 
@@ -271,6 +273,128 @@ impl IconStore {
             if let Some(Some(mask)) = self.masks.get(&key) {
                 draw_mask(dst, mask, cx, cy, color, clip);
             }
+        }
+    }
+}
+
+/// Signed distance to the rounded triangle used by the Play glyph, already
+/// expanded by `stroke` (the half-width of the injected outline). Coordinates
+/// follow the 960-unit Material Symbols grid.
+fn sd_play_triangle(x: f32, y: f32, stroke: f32) -> f32 {
+    // Outer triangle corners at (320, 200.26), (760.55, 480), (320, 759.74)
+    // with 40-unit rounded corners; these are the inward-offset core corners.
+    const CORE: [(f32, f32); 3] = [
+        (685.9292, 480.0),
+        (360.0, 686.9582),
+        (360.0, 273.0418),
+    ];
+    let mut min_d2 = f32::MAX;
+    let mut inside = true;
+    for i in 0..3 {
+        let (ax, ay) = CORE[i];
+        let (bx, by) = CORE[(i + 1) % 3];
+        let ex = bx - ax;
+        let ey = by - ay;
+        let px = x - ax;
+        let py = y - ay;
+        let t = ((px * ex + py * ey) / (ex * ex + ey * ey)).clamp(0.0, 1.0);
+        let dx = px - ex * t;
+        let dy = py - ey * t;
+        min_d2 = min_d2.min(dx * dx + dy * dy);
+        let cross = ex * py - ey * px;
+        if cross < 0.0 {
+            inside = false;
+        }
+    }
+    let dist = min_d2.sqrt();
+    // Inside the core triangle the signed distance is negative; offset the
+    // core by the base corner radius and the animated outline half-width.
+    (if inside { -dist } else { dist }) - 40.0 - stroke
+}
+
+/// Signed distance to the Pause glyph: two vertical capsules.
+fn sd_pause_capsules(x: f32, y: f32, stroke: f32) -> f32 {
+    let cy = (y - 480.0).clamp(-200.0, 200.0) + 480.0;
+    let dxl = x - 320.0;
+    let dyl = y - cy;
+    let dxr = x - 640.0;
+    let dyr = y - cy;
+    let dl = (dxl * dxl + dyl * dyl).sqrt();
+    let dr = (dxr * dxr + dyr * dyr).sqrt();
+    dl.min(dr) - 80.0 - stroke
+}
+
+fn rasterize_play_morph(size: u32, weight_q: u8, progress_q: u8) -> Option<Mask> {
+    let progress = progress_q.min(32) as f32 / 32.0;
+    let weight = weight_from_key(weight_q);
+    // Play/Pause use the filled-glyph optical stroke scale (0.76).
+    let stroke = 0.5 * STROKE_UNITS * 0.76 * weight;
+    let grid = 960.0;
+    let scale = size as f32 / grid;
+    let mut alpha = vec![0u8; (size * size) as usize];
+    let mut any = false;
+    for py in 0..size {
+        let y = (py as f32 + 0.5) / scale;
+        for px in 0..size {
+            let x = (px as f32 + 0.5) / scale;
+            let d_play = sd_play_triangle(x, y, stroke);
+            let d_pause = sd_pause_capsules(x, y, stroke);
+            let d = d_play + (d_pause - d_play) * progress;
+            let coverage = (0.5 - d * scale).clamp(0.0, 1.0);
+            let a = (coverage * 255.0).round() as u8;
+            if a != 0 {
+                any = true;
+            }
+            alpha[(py * size + px) as usize] = a;
+        }
+    }
+    if !any {
+        return None;
+    }
+    Some(Mask {
+        width: size,
+        height: size,
+        alpha,
+    })
+}
+
+impl IconStore {
+    /// Draw the Play/Pause control at a continuous shape-morph progress
+    /// (`0` = Play triangle, `1` = Pause capsules). Intermediate masks are
+    /// rasterized analytically from the blended signed distance fields and
+    /// cached in 1/32 progress buckets, so the hot path stays a tint blit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_play_morph(
+        &mut self,
+        dst: &mut PixmapMut,
+        progress: f32,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        color: Rgba,
+        weight: f32,
+        clip: Clip,
+    ) {
+        if color.a == 0
+            || !size.is_finite()
+            || size <= 0.0
+            || !weight.is_finite()
+            || !progress.is_finite()
+            || !cx.is_finite()
+            || !cy.is_finite()
+        {
+            return;
+        }
+        let size_px = size.round().clamp(1.0, 256.0) as u32;
+        let weight_q = weight_key(weight);
+        let progress_q = (progress.clamp(0.0, 1.0) * 32.0).round() as u8;
+        let key = (size_px, weight_q, progress_q);
+        if !self.morph_masks.contains_key(&key) {
+            let mask = rasterize_play_morph(size_px, weight_q, progress_q);
+            self.morph_masks.insert(key, mask);
+        }
+        if let Some(Some(mask)) = self.morph_masks.get(&key) {
+            draw_mask(dst, mask, cx, cy, color, clip);
         }
     }
 }
@@ -386,6 +510,28 @@ mod tests {
             assert!(!icon.svg().contains("fill=\"none\""));
             assert!(icon.svg().contains("<path d=\""));
         }
+    }
+
+    #[test]
+    fn play_pause_morph_endpoints_match_their_shapes() {
+        // At play, the middle of the triangle is inked and the gap between
+        // pause bars is not; at pause, the bars separate at the horizontal
+        // center while the left bar keeps ink.
+        let play = rasterize_play_morph(48, weight_key(WEIGHT_MEDIUM), 0).unwrap();
+        let pause = rasterize_play_morph(48, weight_key(WEIGHT_MEDIUM), 32).unwrap();
+        assert!(mid_alpha(&play, 24.0, 24.0) > 200);
+        assert_eq!(mid_alpha(&pause, 24.0, 24.0), 0);
+        assert!(mid_alpha(&pause, 16.0, 24.0) > 200);
+        assert!(mid_alpha(&play, 16.0, 24.0) > 200);
+        let mid = rasterize_play_morph(48, weight_key(WEIGHT_MEDIUM), 16).unwrap();
+        assert!(ink(&mid) > 0);
+        assert_ne!(ink(&play), ink(&pause));
+    }
+
+    fn mid_alpha(mask: &Mask, cx: f32, cy: f32) -> u8 {
+        let x = (cx * mask.width as f32 / 48.0) as u32;
+        let y = (cy * mask.height as f32 / 48.0) as u32;
+        mask.alpha[(y * mask.width + x) as usize]
     }
 
     #[test]

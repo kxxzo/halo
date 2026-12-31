@@ -1197,31 +1197,22 @@ impl<'a> Painter<'a> {
                     WEIGHT_REGULAR
                 };
                 if matches!(control.glyph, Icon::Play | Icon::Pause) {
-                    // Crossfade play <-> pause using the animated blend; each
-                    // glyph also thins as it fades through the shared weight
-                    // coupling, so the toggle reads as a soft morph.
-                    let p = media.play_progress.clamp(0.0, 1.0);
-                    let play_a = 1.0 - p;
-                    if play_a > 0.001 {
-                        self.icon(
-                            Icon::Play,
-                            cx,
-                            cy,
-                            control.size + 2.0,
-                            color.scale_alpha(a * play_a),
-                            weight,
-                        );
-                    }
-                    if p > 0.001 {
-                        self.icon(
-                            Icon::Pause,
-                            cx,
-                            cy,
-                            control.size + 2.0,
-                            color.scale_alpha(a * p),
-                            weight,
-                        );
-                    }
+                    // Morph the triangle into the two pause capsules using the
+                    // animated geometry blend, with the same fade-coupled
+                    // weight behaviour as the rest of the icon set.
+                    let color = color.scale_alpha(a);
+                    let presence = color.a as f32 / 255.0;
+                    let animated_weight = weight * (0.58 + 0.42 * presence.clamp(0.0, 1.0));
+                    self.icons.draw_play_morph(
+                        &mut self.pix,
+                        media.play_progress,
+                        cx - self.ox,
+                        cy - self.oy,
+                        control.size + 2.0,
+                        color,
+                        animated_weight,
+                        self.clip,
+                    );
                 } else {
                     self.icon(
                         control.glyph,

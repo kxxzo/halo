@@ -563,7 +563,7 @@ pub struct Anims {
     pub media_progress: Spring,
     /// Paused artwork desaturation/darkening, animated on play-state changes.
     pub media_dim: Spring,
-    /// Play button glyph blend (0 play, 1 pause), eased on state changes.
+    /// Play/pause shape-morph progress (0 play triangle, 1 pause bars).
     pub media_play: Spring,
 }
 
@@ -739,7 +739,7 @@ pub struct MediaLayout {
     pub can_seek: bool,
     pub seek_hover: bool,
     pub controls: Vec<ControlLayout>,
-    /// Play/pause glyph blend (0 = play, 1 = pause).
+    /// Play/pause shape-morph progress (0 = play, 1 = pause).
     pub play_progress: f32,
 }
 
