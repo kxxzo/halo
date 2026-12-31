@@ -1051,14 +1051,43 @@ impl<'a> Painter<'a> {
         } else {
             WEIGHT_MEDIUM
         };
+        let icon_cx = vol.mute.x + vol.mute.w / 2.0;
+        let icon_cy = vol.mute.y + vol.mute.h / 2.0;
+        let icon_color = glyph_color.scale_alpha(alpha);
         self.icon(
             vol.glyph,
-            vol.mute.x + vol.mute.w / 2.0,
-            vol.mute.y + vol.mute.h / 2.0,
+            icon_cx,
+            icon_cy,
             18.0,
-            glyph_color.scale_alpha(alpha),
+            icon_color,
             volume_weight,
         );
+        for (icon, wave_alpha) in [
+            (Icon::VolumeWave1, vol.waves[0]),
+            (Icon::VolumeWave2, vol.waves[1]),
+            (Icon::VolumeWave3, vol.waves[2]),
+        ] {
+            if wave_alpha > 0.001 {
+                self.icon(
+                    icon,
+                    icon_cx,
+                    icon_cy,
+                    18.0,
+                    icon_color.scale_alpha(wave_alpha),
+                    volume_weight,
+                );
+            }
+        }
+        if vol.mute_opacity > 0.001 {
+            self.icon(
+                Icon::VolumeMute,
+                icon_cx,
+                icon_cy,
+                18.0,
+                icon_color.scale_alpha(vol.mute_opacity),
+                volume_weight,
+            );
+        }
         let percent_lh = self.fonts.line_height(15.0, true);
         self.text_right(
             &vol.percent,

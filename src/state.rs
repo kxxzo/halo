@@ -558,6 +558,8 @@ pub struct Anims {
     pub hero_opacity: Spring,
     pub osd: Spring,
     pub volume: Spring,
+    /// Muted slash visibility, eased independently from the level spring.
+    pub volume_mute: Spring,
     pub media_progress: Spring,
     /// Paused artwork desaturation/darkening, animated on play-state changes.
     pub media_dim: Spring,
@@ -587,6 +589,7 @@ impl Anims {
             hero_opacity: Spring::opacity(0.0),
             osd: Spring::opacity(0.0),
             volume: Spring::selection(0.0),
+            volume_mute: Spring::opacity(0.0),
             media_progress: Spring::selection(0.0),
             media_dim: Spring::opacity(0.0),
         }
@@ -621,6 +624,7 @@ impl Anims {
         self.hero_opacity.step(now);
         self.osd.step(now);
         self.volume.step(now);
+        self.volume_mute.step(now);
         self.media_progress.step(now);
         self.media_dim.step(now);
     }
@@ -647,6 +651,7 @@ impl Anims {
             || self.hero_opacity.active(now)
             || self.osd.active(now)
             || self.volume.active(now)
+            || self.volume_mute.active(now)
             || self.media_progress.active(now)
             || self.media_dim.active(now)
     }
@@ -691,6 +696,10 @@ pub struct VolumeLayout {
     pub track: Rect,
     pub mute: Rect,
     pub glyph: Icon,
+    /// Independent volume wave layer opacities, easing between level states.
+    pub waves: [f32; 3],
+    /// Muted slash opacity.
+    pub mute_opacity: f32,
     pub percent: String,
     pub muted: bool,
     pub display: f32,
@@ -1199,6 +1208,10 @@ impl Shell {
         shell.anims.width.jump(w);
         shell.anims.height.jump(h);
         shell.anims.volume.jump(shell.volume.volume);
+        shell
+            .anims
+            .volume_mute
+            .jump(if shell.volume.muted { 1.0 } else { 0.0 });
         shell.anims.ws_widths[0].jump(WS_WIDTH_ACTIVE);
         shell.anims.ws_active[0].jump(1.0);
         shell.anims.volume_reveal.jump(0.0);
@@ -2587,6 +2600,11 @@ impl Shell {
                 now,
             );
         }
+        self.anims.volume_mute.set(
+            if self.volume.muted { 1.0 } else { 0.0 },
+            self.motion(150.0),
+            now,
+        );
 
         let redraw = was_dirty
             || self.dirty
@@ -2939,22 +2957,25 @@ impl Shell {
         } else {
             format!("{}%", (percent_value * 100.0).round() as i32)
         };
-        let glyph = if !self.volume.ready {
-            Icon::VolumeZero
-        } else if self.volume.muted {
-            Icon::VolumeMute
+        let level = if self.volume.ready && !self.volume.muted {
+            percent_value.clamp(0.0, 1.0)
         } else {
-            let p = (percent_value * 100.0).round() as i32;
-            if p == 0 {
-                Icon::VolumeZero
-            } else if p < 34 {
-                Icon::VolumeLow
-            } else if p < 67 {
-                Icon::VolumeMedium
-            } else {
-                Icon::VolumeHigh
-            }
+            0.0
         };
+        let wave = |lo: f32, hi: f32| {
+            let t = ((level - lo) / (hi - lo)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let mute_opacity = if self.volume.ready && self.volume.muted {
+            self.anims.volume_mute.value(now).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let waves = [
+            wave(0.03, 0.22) * (1.0 - mute_opacity),
+            wave(0.28, 0.46) * (1.0 - mute_opacity),
+            wave(0.60, 0.78) * (1.0 - mute_opacity),
+        ];
         if morph > 0.05 && reveal > 0.05 {
             // Register the slider before the mute button so the button keeps
             // priority if the expanded slider target touches its edge.
@@ -2972,7 +2993,9 @@ impl Shell {
             radius,
             track,
             mute,
-            glyph,
+            glyph: Icon::VolumeZero,
+            waves,
+            mute_opacity,
             percent,
             muted: self.volume.muted,
             display: percent_value,

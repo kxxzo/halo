@@ -6,22 +6,22 @@ use tiny_skia::{Pixmap, PixmapMut, Transform};
 use crate::images::Clip;
 use crate::theme::Rgba;
 
-/// Stroke-weight multipliers for the contexts the built-in icons appear in.
-/// The SVGs are drawn with a 1.8 unit base stroke at `WEIGHT_REGULAR`.
-pub const WEIGHT_LIGHT: f32 = 0.82;
+/// Optical stroke-weight multipliers for the contexts built-in icons appear in.
+pub const WEIGHT_LIGHT: f32 = 0.80;
 pub const WEIGHT_REGULAR: f32 = 1.0;
-pub const WEIGHT_MEDIUM: f32 = 1.16;
-pub const WEIGHT_BOLD: f32 = 1.32;
+pub const WEIGHT_MEDIUM: f32 = 1.18;
+pub const WEIGHT_BOLD: f32 = 1.36;
 /// Large splash artwork reads better with a comparatively lighter stroke.
-pub const WEIGHT_SPLASH: f32 = 0.68;
+pub const WEIGHT_SPLASH: f32 = 0.64;
 
 const WEIGHT_STEPS: f32 = 16.0;
 const MIN_WEIGHT: f32 = 0.35;
 const MAX_WEIGHT: f32 = 2.2;
+/// Stroke width in the 960-unit Material Symbols grid at regular weight.
+const STROKE_UNITS: f32 = 46.0;
 
-/// Built-in interface icons, rasterized from the SVG files in
-/// `assets/icons` once per displayed size and weight, then tinted with the
-/// theme color.
+/// Built-in interface icons, rasterized from the SVGs in `assets/icons` once
+/// per displayed size and weight bucket into cached alpha masks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     Search,
@@ -37,9 +37,9 @@ pub enum Icon {
     Close,
     Trash,
     VolumeZero,
-    VolumeLow,
-    VolumeMedium,
-    VolumeHigh,
+    VolumeWave1,
+    VolumeWave2,
+    VolumeWave3,
     VolumeMute,
     Previous,
     Play,
@@ -69,9 +69,9 @@ impl Icon {
         Icon::Close,
         Icon::Trash,
         Icon::VolumeZero,
-        Icon::VolumeLow,
-        Icon::VolumeMedium,
-        Icon::VolumeHigh,
+        Icon::VolumeWave1,
+        Icon::VolumeWave2,
+        Icon::VolumeWave3,
         Icon::VolumeMute,
         Icon::Previous,
         Icon::Play,
@@ -100,9 +100,9 @@ impl Icon {
             Icon::Close => include_str!("../assets/icons/close.svg"),
             Icon::Trash => include_str!("../assets/icons/trash.svg"),
             Icon::VolumeZero => include_str!("../assets/icons/volume-zero.svg"),
-            Icon::VolumeLow => include_str!("../assets/icons/volume-low.svg"),
-            Icon::VolumeMedium => include_str!("../assets/icons/volume-medium.svg"),
-            Icon::VolumeHigh => include_str!("../assets/icons/volume-high.svg"),
+            Icon::VolumeWave1 => include_str!("../assets/icons/volume-wave1.svg"),
+            Icon::VolumeWave2 => include_str!("../assets/icons/volume-wave2.svg"),
+            Icon::VolumeWave3 => include_str!("../assets/icons/volume-wave3.svg"),
             Icon::VolumeMute => include_str!("../assets/icons/volume-mute.svg"),
             Icon::Previous => include_str!("../assets/icons/previous.svg"),
             Icon::Play => include_str!("../assets/icons/play.svg"),
@@ -116,6 +116,23 @@ impl Icon {
             Icon::Music => include_str!("../assets/icons/music.svg"),
         }
     }
+
+    /// Filled glyphs already carry more optical mass than outlined ones, so
+    /// they need a slightly slimmer added stroke to keep the same perceived
+    /// weight as the rest of the set.
+    fn stroke_scale(self) -> f32 {
+        match self {
+            Icon::Play
+            | Icon::Pause
+            | Icon::Previous
+            | Icon::Next
+            | Icon::CheckboxChecked
+            | Icon::CheckboxPartial
+            | Icon::RadioChecked => 0.76,
+            Icon::Search | Icon::Smile | Icon::Bell | Icon::Music => 0.94,
+            _ => 1.0,
+        }
+    }
 }
 
 fn weight_key(weight: f32) -> u8 {
@@ -126,20 +143,8 @@ fn weight_from_key(key: u8) -> f32 {
     key as f32 / WEIGHT_STEPS
 }
 
-fn parse_attr_float(raw: &str) -> Option<f32> {
-    raw.parse::<f32>()
-        .ok()
-        .or_else(|| {
-            if raw.starts_with('.') {
-                format!("0{raw}").parse::<f32>().ok()
-            } else {
-                None
-            }
-        })
-}
-
 fn format_attr_float(value: f32) -> String {
-    let mut text = format!("{value:.3}");
+    let mut text = format!("{value:.2}");
     while text.ends_with('0') {
         text.pop();
     }
@@ -152,34 +157,24 @@ fn format_attr_float(value: f32) -> String {
     text
 }
 
-/// Scale every `stroke-width` in an icon so one weight parameter changes both
-/// the base outline and its deliberate accent strokes together.
-fn scaled_svg(icon: Icon, weight: f32) -> Cow<'static, str> {
-    const MARKER: &str = "stroke-width=\"";
+/// Inject a round-capped stroke into the Material Symbols path so the single
+/// stroke weight parameter smoothly thickens or lightens every outline while
+/// preserving the rounded shape geometry.
+fn weighted_svg(icon: Icon, weight: f32) -> Cow<'static, str> {
     let src = icon.svg();
-    if (weight - 1.0).abs() < 0.0001 {
+    let stroke = format_attr_float(STROKE_UNITS * icon.stroke_scale() * weight);
+    let Some(open_end) = src.find('>') else {
+        return Cow::Borrowed(src);
+    };
+    if !src.starts_with("<svg") {
         return Cow::Borrowed(src);
     }
-    let mut out = String::with_capacity(src.len() + 24);
-    let mut rest = src;
-    while let Some(pos) = rest.find(MARKER) {
-        let value_start = pos + MARKER.len();
-        out.push_str(&rest[..value_start]);
-        let after = &rest[value_start..];
-        if let Some(end) = after.find('"') {
-            let raw = &after[..end];
-            if let Some(value) = parse_attr_float(raw) {
-                out.push_str(&format_attr_float(value * weight));
-            } else {
-                out.push_str(raw);
-            }
-            rest = &after[end..];
-        } else {
-            out.push_str(after);
-            rest = "";
-        }
-    }
-    out.push_str(rest);
+    let mut out = String::with_capacity(src.len() + 128);
+    out.push_str(&src[..open_end]);
+    out.push_str(&format!(
+        " fill=\"#fff\" stroke=\"#fff\" stroke-width=\"{stroke}\" stroke-linecap=\"round\" stroke-linejoin=\"round\""
+    ));
+    out.push_str(&src[open_end..]);
     Cow::Owned(out)
 }
 
@@ -204,7 +199,7 @@ impl IconStore {
 
     fn rasterize(&mut self, icon: Icon, size: u32, weight_q: u8) -> Option<Mask> {
         let tree = self.trees.entry((icon, weight_q)).or_insert_with(|| {
-            let svg = scaled_svg(icon, weight_from_key(weight_q));
+            let svg = weighted_svg(icon, weight_from_key(weight_q));
             resvg::usvg::Tree::from_str(
                 svg.as_ref(),
                 &resvg::usvg::Options::default(),
@@ -239,9 +234,8 @@ impl IconStore {
     }
 
     /// Draw an icon centered at `(cx, cy)` in local surface coordinates.
-    /// The mask is rendered from SVG once per `(icon, size, weight)` and
-    /// cached; each frame is a clipped premultiplied-alpha tint blit with no
-    /// allocations.
+    /// Masks are rendered once per `(icon, size, weight)` and cached; each
+    /// frame is a clipped premultiplied-alpha tint blit with no allocations.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
@@ -341,6 +335,10 @@ fn draw_mask(dst: &mut PixmapMut, mask: &Mask, cx: f32, cy: f32, color: Rgba, cl
 mod tests {
     use super::*;
 
+    fn ink(mask: &Mask) -> u64 {
+        mask.alpha.iter().map(|&a| a as u64).sum()
+    }
+
     #[test]
     fn every_icon_parses_and_rasterizes() {
         let mut store = IconStore::new();
@@ -358,29 +356,39 @@ mod tests {
     #[test]
     fn heavier_weight_adds_ink_even_for_filled_icons() {
         let mut store = IconStore::new();
-        for icon in [Icon::Search, Icon::Pause, Icon::Play] {
+        for icon in Icon::ALL {
             let light = store
                 .rasterize(icon, 48, weight_key(WEIGHT_LIGHT))
                 .unwrap();
             let bold = store.rasterize(icon, 48, weight_key(WEIGHT_BOLD)).unwrap();
-            let light_ink: u64 = light.alpha.iter().map(|&a| a as u64).sum();
-            let bold_ink: u64 = bold.alpha.iter().map(|&a| a as u64).sum();
             assert!(
-                bold_ink > light_ink,
+                ink(&bold) > ink(&light),
                 "icon {icon:?} did not gain coverage with weight"
             );
         }
     }
 
     #[test]
-    fn base_weight_keeps_svg_untouched() {
-        assert!(matches!(scaled_svg(Icon::Search, 1.0), Cow::Borrowed(_)));
-        let heavy = scaled_svg(Icon::Search, 1.5);
-        assert!(heavy.contains("stroke-width=\"2.7\""));
-        assert!(!heavy.contains("stroke-width=\"1.8\""));
-        let calculator = scaled_svg(Icon::Calculator, 1.5);
-        assert!(calculator.contains("stroke-width=\"2.7\""));
-        assert!(calculator.contains("stroke-width=\"3.9\""));
+    fn weighted_svg_injects_round_stroke() {
+        let svg = weighted_svg(Icon::Search, 1.0);
+        assert!(svg.contains("stroke-width=\"43.24\""));
+        assert!(svg.contains("stroke-linecap=\"round\""));
+        let bold = weighted_svg(Icon::Search, 1.5);
+        assert!(bold.contains("stroke-width=\"64.86\""));
+    }
+
+    #[test]
+    fn volume_layers_are_independent_shapes() {
+        for icon in [
+            Icon::VolumeZero,
+            Icon::VolumeWave1,
+            Icon::VolumeWave2,
+            Icon::VolumeWave3,
+            Icon::VolumeMute,
+        ] {
+            assert!(!icon.svg().contains("fill=\"none\""));
+            assert!(icon.svg().contains("<path d=\""));
+        }
     }
 
     #[test]
