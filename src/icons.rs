@@ -129,7 +129,8 @@ impl Icon {
             | Icon::CheckboxChecked
             | Icon::CheckboxPartial
             | Icon::RadioChecked => 0.76,
-            Icon::Search | Icon::Smile | Icon::Bell | Icon::Music => 0.94,
+            Icon::Search => 1.5,
+            Icon::Smile | Icon::Bell | Icon::Music => 0.94,
             _ => 1.0,
         }
     }
@@ -371,10 +372,10 @@ mod tests {
     #[test]
     fn weighted_svg_injects_round_stroke() {
         let svg = weighted_svg(Icon::Search, 1.0);
-        assert!(svg.contains("stroke-width=\"43.24\""));
+        assert!(svg.contains("stroke-width=\"69\""));
         assert!(svg.contains("stroke-linecap=\"round\""));
         let bold = weighted_svg(Icon::Search, 1.5);
-        assert!(bold.contains("stroke-width=\"64.86\""));
+        assert!(bold.contains("stroke-width=\"103.5\""));
     }
 
     #[test]

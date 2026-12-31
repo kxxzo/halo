@@ -3052,15 +3052,15 @@ impl Shell {
         };
         let mut controls = Vec::new();
         let buttons = [
-            (Action::MediaPrevious, Icon::Previous, 18.0, mv.can_previous, false),
+            (Action::MediaPrevious, Icon::Previous, 20.0, mv.can_previous, false),
             (
                 Action::MediaPlay,
                 if mv.playing { Icon::Pause } else { Icon::Play },
-                20.0,
+                22.0,
                 mv.can_toggle,
                 true,
             ),
-            (Action::MediaNext, Icon::Next, 18.0, mv.can_next, false),
+            (Action::MediaNext, Icon::Next, 20.0, mv.can_next, false),
         ];
         let gap = 20.0;
         let box_w = 44.0;
