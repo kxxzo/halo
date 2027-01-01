@@ -293,6 +293,27 @@ impl Theme {
 
 }
 
+/// Just the chromatic Material 3 roles shown in the wallpaper switcher's
+/// palette dots, computed exactly like [`Theme::tonal_spot`] for the forced
+/// dark glass scheme without building the dozens of unused roles.
+pub fn preview_colors(source: Hct) -> [Argb; 7] {
+    let chroma_scale = source_chroma_scale(source.chroma);
+    let chroma = |target: f64| target * chroma_scale;
+    let mut primary = TonalPalette::new(source.hue, chroma(96.0));
+    let mut secondary = TonalPalette::new(source.hue, chroma(28.0));
+    let mut tertiary = TonalPalette::new(source.hue + 60.0, chroma(64.0));
+    let mut error = TonalPalette::new(25.0, 84.0);
+    [
+        primary.tone(72.0),
+        primary.tone(30.0),
+        secondary.tone(72.0),
+        secondary.tone(30.0),
+        tertiary.tone(72.0),
+        tertiary.tone(30.0),
+        error.tone(72.0),
+    ]
+}
+
 /// Maps a seed's CAM16 chroma to a palette chroma multiplier. Neutral seeds
 /// (below the Material chroma cutoff) produce entirely achromatic palettes;
 /// clearly chromatic seeds get the full vibrant palettes.

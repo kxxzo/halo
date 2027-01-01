@@ -73,7 +73,7 @@ impl App {
     }
 
     fn draw(&mut self) {
-        if std::env::var_os("HALO_DEBUG").is_some() {
+        if crate::env_cached!("HALO_DEBUG").is_some() {
             use std::sync::atomic::{AtomicU64, Ordering};
             static FRAMES: AtomicU64 = AtomicU64::new(0);
             let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -88,7 +88,7 @@ impl App {
                 unsafe { libc::malloc_trim(0); }
             }
         }
-        let dbg = std::env::var_os("HALO_DEBUG").is_some();
+        let dbg = crate::env_cached!("HALO_DEBUG").is_some();
         let t0 = Instant::now();
         let now = Instant::now();
         let layout = self.shell.layout(now);
@@ -155,7 +155,7 @@ impl App {
         };
         render::draw(&mut self.shell, &layout, &mut pixmap, damage);
         if dbg { eprintln!("halo: render {:?}", t0.elapsed()); }
-        if let Some(path) = std::env::var_os("HALO_DUMP") {
+        if let Some(path) = crate::env_cached!("HALO_DUMP") {
             if let Some(mut copy) = tiny_skia::Pixmap::new(width, height) {
                 copy.data_mut().copy_from_slice(pixmap.data_mut());
                 let _ = copy.save_png(path);
@@ -166,7 +166,7 @@ impl App {
         if dx1 > dx && dy1 > dy {
             surface.damage_buffer(dx, dy, dx1 - dx, dy1 - dy);
         }
-        if std::env::var_os("HALO_DAMAGE_TRACE").is_some() {
+        if crate::env_cached!("HALO_DAMAGE_TRACE").is_some() {
             eprintln!(
                 "halo: damage {}x{} at {},{} ({} px)",
                 dx1 - dx,
@@ -207,9 +207,9 @@ impl App {
         // RSS) for a UI that only redraws on input. Frame pacing is identical
         // because both paths are driven by wl_surface.frame callbacks.
         // Set HALO_GPU=1 to opt back into the GL uploader.
-        if std::env::var_os("HALO_SHM").is_some() || std::env::var_os("HALO_GPU").is_none() {
+        if crate::env_cached!("HALO_SHM").is_some() || crate::env_cached!("HALO_GPU").is_none() {
             self.gl_failed = true;
-            if std::env::var_os("HALO_DEBUG").is_some() {
+            if crate::env_cached!("HALO_DEBUG").is_some() {
                 eprintln!("halo: using wl_shm (HALO_GPU not set)");
             }
             return;
@@ -233,7 +233,7 @@ impl App {
             return;
         }
         self.last_input = Some(pill);
-        if std::env::var_os("HALO_DEBUG").is_some() {
+        if crate::env_cached!("HALO_DEBUG").is_some() {
             eprintln!("halo: input region {:.0},{:.0} {:.0}x{:.0}", pill.x, pill.y, pill.w, pill.h);
         }
         let region = self.compositor.wl_compositor().create_region(&self.qh, ());
@@ -269,12 +269,12 @@ impl App {
             match pointer.set_cursor(conn, icon) {
                 Ok(()) => {
                     self.cursor_icon = Some(icon);
-                    if std::env::var_os("HALO_DEBUG").is_some() {
+                    if crate::env_cached!("HALO_DEBUG").is_some() {
                         eprintln!("halo: cursor -> {icon:?}");
                     }
                 }
                 Err(err) => {
-                    if std::env::var_os("HALO_DEBUG").is_some() {
+                    if crate::env_cached!("HALO_DEBUG").is_some() {
                         eprintln!("halo: cursor {icon:?} failed: {err:?}");
                     }
                 }
@@ -295,7 +295,7 @@ fn cursor_for(action: Option<Action>) -> CursorIcon {
 
 
 fn dump_frame(pixmap: &tiny_skia::Pixmap, _width: u32, _height: u32) {
-    if let Some(path) = std::env::var_os("HALO_DUMP") {
+    if let Some(path) = crate::env_cached!("HALO_DUMP") {
         let _ = pixmap.save_png(path);
     }
 }
@@ -326,7 +326,7 @@ impl CompositorHandler for App {
         _: &wl_surface::WlSurface,
         _: u32,
     ) {
-        if std::env::var_os("HALO_DEBUG").is_some() && self.frame_pending {
+        if crate::env_cached!("HALO_DEBUG").is_some() && self.frame_pending {
             use std::sync::atomic::{AtomicU64, Ordering};
             static CALLBACKS: AtomicU64 = AtomicU64::new(0);
             let n = CALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -336,7 +336,7 @@ impl CompositorHandler for App {
         }
         self.frame_pending = false;
         let now = Instant::now();
-        if std::env::var_os("HALO_FRAME_TRACE").is_some() {
+        if crate::env_cached!("HALO_FRAME_TRACE").is_some() {
             let interval = self.frame_cb_at.map(|t| now.duration_since(t));
             eprintln!(
                 "halo: frame-cb interval={} latency={}",
@@ -414,7 +414,7 @@ impl LayerShellHandler for App {
         if (suggested.0 != 0 && suggested.0 != self.width)
             || (suggested.1 != 0 && suggested.1 != self.height)
         {
-            if std::env::var_os("HALO_DEBUG").is_some() {
+            if crate::env_cached!("HALO_DEBUG").is_some() {
                 eprintln!(
                     "halo: ignoring configure size {}x{}, keeping fixed {}x{}",
                     suggested.0, suggested.1, self.width, self.height
@@ -448,7 +448,7 @@ impl SeatHandler for App {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
-        if std::env::var_os("HALO_DEBUG").is_some() {
+        if crate::env_cached!("HALO_DEBUG").is_some() {
             eprintln!("halo: seat capability {capability:?}");
         }
         if capability == Capability::Pointer && self.pointer.is_none() {
@@ -587,12 +587,12 @@ impl PointerHandler for App {
         _: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
-        if std::env::var_os("HALO_DEBUG").is_some() {
+        if crate::env_cached!("HALO_DEBUG").is_some() {
             eprintln!("halo: pointer frame {} events", events.len());
         }
         let mut entered = false;
         for event in events {
-            if std::env::var_os("HALO_DEBUG").is_some() {
+            if crate::env_cached!("HALO_DEBUG").is_some() {
                 eprintln!("halo: pointer event {:?} on {}", event.kind, &event.surface == self.layer().wl_surface());
             }
             if &event.surface != self.layer().wl_surface() {
@@ -770,11 +770,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     WaylandSource::new(conn, event_queue).insert(handle.clone())?;
 
-    if std::env::var_os("HALO_DEBUG").is_some() {
+    if crate::env_cached!("HALO_DEBUG").is_some() {
         eprintln!("halo: wayland loop ready");
     }
     handle.insert_source(rx, |event, _, app: &mut App| {
-        if std::env::var_os("HALO_DEBUG").is_some() {
+        if crate::env_cached!("HALO_DEBUG").is_some() {
             use std::sync::atomic::{AtomicU64, Ordering};
             static EVENTS: AtomicU64 = AtomicU64::new(0);
             let n = EVENTS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -790,7 +790,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let timer = Timer::from_duration(Duration::from_millis(16));
     handle.insert_source(timer, |_, _, app: &mut App| {
-        if std::env::var_os("HALO_DEBUG").is_some() {
+        if crate::env_cached!("HALO_DEBUG").is_some() {
             use std::sync::atomic::{AtomicU64, Ordering};
             static TICKS: AtomicU64 = AtomicU64::new(0);
             let n = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -803,7 +803,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 // A compositor can stop delivering frame callbacks (output
                 // asleep, surface briefly occluded). Never let that freeze
                 // the UI: retry with the timer-driven path.
-                if std::env::var_os("HALO_DEBUG").is_some() {
+                if crate::env_cached!("HALO_DEBUG").is_some() {
                     eprintln!("halo: frame callback late; retrying");
                 }
                 app.frame_pending = false;

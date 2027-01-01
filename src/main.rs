@@ -4,6 +4,17 @@ mod hyprland;
 mod icons;
 mod images;
 mod ipc;
+/// Read an environment flag once and cache it for the process lifetime.
+/// These flags are diagnostic switches; hot render/input paths must not
+/// allocate an `OsString` through `std::env::var_os` on every frame.
+#[macro_export]
+macro_rules! env_cached {
+    ($name:literal) => {{
+        static VALUE: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+        VALUE.get_or_init(|| std::env::var_os($name))
+    }};
+}
+
 mod launcher;
 mod media;
 mod notifications;

@@ -1,8 +1,10 @@
 //! Wallpaper analysis: downsample, cluster in Lab, and score candidate
 //! colors with the Material color utilities scoring heuristic.
 
+use std::cell::RefCell;
+
 use super::color::{
-    argb_from_lab, hex, lab_from_argb, linearized, lstar_from_y, rgb, Hct, Argb,
+    argb_from_lab, hex, lab_from_argb, lstar_from_y, rgb, Hct, Argb,
 };
 
 pub struct Analysis {
@@ -13,6 +15,21 @@ pub struct Analysis {
 struct LabPoint {
     lab: [f64; 3],
     weight: f64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Bin {
+    count: u32,
+    r: u32,
+    g: u32,
+    b: u32,
+}
+
+thread_local! {
+    /// Reused 15-bit colour histogram for palette analysis. Keeping the
+    /// 512 KiB table per thread avoids reallocating and zeroing it on every
+    /// on-demand extraction; occupied bins are reset as they are consumed.
+    static BINS: RefCell<Vec<Bin>> = RefCell::new(vec![Bin::default(); 32 * 32 * 32]);
 }
 
 pub fn analyze_rgba(img: &crate::images::DecodedImage, debug: bool) -> Result<Analysis, String> {
@@ -41,56 +58,55 @@ pub fn analyze_rgba(img: &crate::images::DecodedImage, debug: bool) -> Result<An
 
     // 5 bits per channel fits in a direct 32768-entry table. This avoids
     // SipHash lookups for every sampled pixel and keeps bin order deterministic.
-    #[derive(Clone, Copy, Default)]
-    struct Bin {
-        count: u32,
-        r: u32,
-        g: u32,
-        b: u32,
-    }
-    let mut bins = vec![Bin::default(); 32 * 32 * 32];
     let mut y_sum = 0.0;
     let mut pixel_count = 0u64;
     let raw = &img.data;
     let row_stride = w as usize * 4;
-    for &sy in &ys {
-        let row = sy * row_stride;
-        for &sx in &xs {
-            let idx = row + sx;
-            let (r, g, b) = (raw[idx], raw[idx + 1], raw[idx + 2]);
-            let key = (((r >> 3) as usize) << 10)
-                | (((g >> 3) as usize) << 5)
-                | ((b >> 3) as usize);
-            let entry = &mut bins[key];
-            entry.count += 1;
-            entry.r += r as u32;
-            entry.g += g as u32;
-            entry.b += b as u32;
-            // Average relative luminance, converted to L* once at the end.
-            y_sum += 0.2126 * linearized(r) + 0.7152 * linearized(g) + 0.0722 * linearized(b);
-            pixel_count += 1;
-        }
-    }
-    let avg_tone = if pixel_count > 0 {
-        lstar_from_y(y_sum / pixel_count as f64)
-    } else {
-        50.0
-    };
-
+    let lin = super::color::linearized_lut();
     let mut points: Vec<LabPoint> = Vec::new();
-    for bin in &bins {
-        if bin.count == 0 {
-            continue;
+    let avg_tone = BINS.with(|cell| {
+        let mut bins = cell.borrow_mut();
+        for &sy in &ys {
+            let row = sy * row_stride;
+            for &sx in &xs {
+                let idx = row + sx;
+                let (r, g, b) = (raw[idx], raw[idx + 1], raw[idx + 2]);
+                let key = (((r >> 3) as usize) << 10)
+                    | (((g >> 3) as usize) << 5)
+                    | ((b >> 3) as usize);
+                let entry = &mut bins[key];
+                entry.count += 1;
+                entry.r += r as u32;
+                entry.g += g as u32;
+                entry.b += b as u32;
+                // Average relative luminance, converted to L* once at the end.
+                y_sum += 0.2126 * lin[r as usize]
+                    + 0.7152 * lin[g as usize]
+                    + 0.0722 * lin[b as usize];
+                pixel_count += 1;
+            }
         }
-        let count = bin.count as f64;
-        let r = (bin.r as f64 / count).round() as u8;
-        let g = (bin.g as f64 / count).round() as u8;
-        let b = (bin.b as f64 / count).round() as u8;
-        points.push(LabPoint {
-            lab: lab_from_argb(rgb(r, g, b)),
-            weight: count,
-        });
-    }
+        let avg_tone = if pixel_count > 0 {
+            lstar_from_y(y_sum / pixel_count as f64)
+        } else {
+            50.0
+        };
+        for bin in bins.iter_mut() {
+            if bin.count == 0 {
+                continue;
+            }
+            let count = bin.count as f64;
+            let r = (bin.r as f64 / count).round() as u8;
+            let g = (bin.g as f64 / count).round() as u8;
+            let b = (bin.b as f64 / count).round() as u8;
+            *bin = Bin::default();
+            points.push(LabPoint {
+                lab: lab_from_argb(rgb(r, g, b)),
+                weight: count,
+            });
+        }
+        avg_tone
+    });
 
     if points.is_empty() {
         let source = Hct::from_argb(0xff42_85f4);
@@ -144,26 +160,155 @@ fn dist2(a: [f64; 3], b: [f64; 3]) -> f64 {
     dl * dl + da * da + db * db
 }
 
+#[inline(always)]
+fn nearest_center(l: f32, a: f32, b: f32, cx: &[f32; 16], cy: &[f32; 16], cz: &[f32; 16]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SSE2 is part of the x86-64 baseline, so this needs no runtime
+        // feature check. Four packed lanes evaluate four candidate centres at
+        // once; the 16 scalar comparisons to pick the winner are cheaper than
+        // 16 scalar distance evaluations.
+        use std::arch::x86_64::*;
+        let mut best = 0usize;
+        let mut best_d = f32::INFINITY;
+        unsafe {
+            let lv = _mm_set1_ps(l);
+            let av = _mm_set1_ps(a);
+            let bv = _mm_set1_ps(b);
+            let mut c = 0usize;
+            while c < 16 {
+                let dl = _mm_sub_ps(lv, _mm_loadu_ps(cx.as_ptr().add(c)));
+                let da = _mm_sub_ps(av, _mm_loadu_ps(cy.as_ptr().add(c)));
+                let db = _mm_sub_ps(bv, _mm_loadu_ps(cz.as_ptr().add(c)));
+                let d = _mm_add_ps(
+                    _mm_add_ps(_mm_mul_ps(dl, dl), _mm_mul_ps(da, da)),
+                    _mm_mul_ps(db, db),
+                );
+                // Horizontal minimum across the four lanes, then only decode
+                // the winning lane when this group beats the running best.
+                let m1 = _mm_min_ps(d, _mm_shuffle_ps(d, d, 0x4E));
+                let m2 = _mm_min_ps(m1, _mm_shuffle_ps(m1, m1, 0xB1));
+                let group_min = _mm_cvtss_f32(m2);
+                if group_min < best_d {
+                    best_d = group_min;
+                    let eq = _mm_cmpeq_ps(d, _mm_set1_ps(group_min));
+                    let mask = _mm_movemask_ps(eq) as u32;
+                    best = c + mask.trailing_zeros() as usize;
+                }
+                c += 4;
+            }
+        }
+        return best;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut best = 0usize;
+        let mut best_d = f32::INFINITY;
+        for c in 0..16 {
+            let dl = l - cx[c];
+            let da = a - cy[c];
+            let db = b - cz[c];
+            let d = dl * dl + da * da + db * db;
+            if d < best_d {
+                best_d = d;
+                best = c;
+            }
+        }
+        best
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn assign_avx2(
+    points: &[LabPoint],
+    cx: &[f32; 16],
+    cy: &[f32; 16],
+    cz: &[f32; 16],
+    assignments: &mut [u8],
+    iteration: usize,
+    sums: &mut [[f64; 3]; 16],
+    weights: &mut [f64; 16],
+) -> bool {
+    use std::arch::x86_64::*;
+    let cx0 = _mm256_loadu_ps(cx.as_ptr());
+    let cy0 = _mm256_loadu_ps(cy.as_ptr());
+    let cz0 = _mm256_loadu_ps(cz.as_ptr());
+    let cx1 = _mm256_loadu_ps(cx.as_ptr().add(8));
+    let cy1 = _mm256_loadu_ps(cy.as_ptr().add(8));
+    let cz1 = _mm256_loadu_ps(cz.as_ptr().add(8));
+    let mut changed = false;
+    for (i, p) in points.iter().enumerate() {
+        let lab = p.lab;
+        let lv = _mm256_set1_ps(lab[0] as f32);
+        let av = _mm256_set1_ps(lab[1] as f32);
+        let bv = _mm256_set1_ps(lab[2] as f32);
+        let dl0 = _mm256_sub_ps(lv, cx0);
+        let da0 = _mm256_sub_ps(av, cy0);
+        let db0 = _mm256_sub_ps(bv, cz0);
+        let d0 = _mm256_add_ps(
+            _mm256_add_ps(_mm256_mul_ps(dl0, dl0), _mm256_mul_ps(da0, da0)),
+            _mm256_mul_ps(db0, db0),
+        );
+        let dl1 = _mm256_sub_ps(lv, cx1);
+        let da1 = _mm256_sub_ps(av, cy1);
+        let db1 = _mm256_sub_ps(bv, cz1);
+        let d1 = _mm256_add_ps(
+            _mm256_add_ps(_mm256_mul_ps(dl1, dl1), _mm256_mul_ps(da1, da1)),
+            _mm256_mul_ps(db1, db1),
+        );
+        let m = _mm256_min_ps(d0, d1);
+        let mut m128 = _mm_min_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
+        m128 = _mm_min_ps(m128, _mm_movehl_ps(m128, m128));
+        m128 = _mm_min_ss(m128, _mm_shuffle_ps(m128, m128, 0x55));
+        let best_d = _mm_cvtss_f32(m128);
+        let target = _mm256_set1_ps(best_d);
+        let eq0 = _mm256_movemask_ps(_mm256_cmp_ps(d0, target, _CMP_EQ_OQ)) as u32;
+        let best = if eq0 != 0 {
+            eq0.trailing_zeros() as usize
+        } else {
+            let eq1 = _mm256_movemask_ps(_mm256_cmp_ps(d1, target, _CMP_EQ_OQ)) as u32;
+            8 + eq1.trailing_zeros() as usize
+        };
+        if assignments[i] != best as u8 {
+            if iteration > 0 {
+                changed = true;
+            }
+            assignments[i] = best as u8;
+        }
+        let w = p.weight;
+        sums[best][0] += lab[0] * w;
+        sums[best][1] += lab[1] * w;
+        sums[best][2] += lab[2] * w;
+        weights[best] += w;
+    }
+    changed
+}
+
 fn weighted_kmeans(points: &mut [LabPoint], k: usize) -> Vec<(Argb, f64)> {
     if points.is_empty() || k == 0 {
         return Vec::new();
     }
+    let k = k.min(16).min(points.len());
 
     // Deterministic weighted k-means++ initialization: start with the most
     // populous bin, then repeatedly pick the bin maximizing weight * distance².
-    let mut centers: Vec<[f64; 3]> = Vec::with_capacity(k);
+    let mut centers = [[0.0f64; 3]; 16];
     let first = points
         .iter()
         .enumerate()
-        .max_by(|(_, a), (_, b)| a.weight.partial_cmp(&b.weight).unwrap_or(std::cmp::Ordering::Equal))
+        .max_by(|(_, a), (_, b)| {
+            a.weight
+                .partial_cmp(&b.weight)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
         .map(|(i, _)| i)
         .unwrap_or(0);
-    centers.push(points[first].lab);
-    let mut min_d: Vec<f64> = points
-        .iter()
-        .map(|p| dist2(p.lab, centers[0]))
-        .collect();
-    while centers.len() < k {
+    centers[0] = points[first].lab;
+    let mut min_d: Vec<f64> = points.iter().map(|p| dist2(p.lab, centers[0])).collect();
+    let mut count = 1usize;
+    while count < k {
         let mut best_idx = 0usize;
         let mut best_score = -1.0f64;
         for (i, p) in points.iter().enumerate() {
@@ -174,7 +319,8 @@ fn weighted_kmeans(points: &mut [LabPoint], k: usize) -> Vec<(Argb, f64)> {
             }
         }
         let next = points[best_idx].lab;
-        centers.push(next);
+        centers[count] = next;
+        count += 1;
         for (i, p) in points.iter().enumerate() {
             let d = dist2(p.lab, next);
             if d < min_d[i] {
@@ -183,34 +329,89 @@ fn weighted_kmeans(points: &mut [LabPoint], k: usize) -> Vec<(Argb, f64)> {
         }
     }
 
-    let mut assignments = vec![0usize; points.len()];
+    // Assignment runs in f32 over transposed arrays so the 16-centre scan can
+    // use packed arithmetic; final centroids still accumulate in f64 so the
+    // resulting cluster colours match the reference implementation.
+    let n = points.len();
+    let mut pl = Vec::with_capacity(n);
+    let mut pa = Vec::with_capacity(n);
+    let mut pb = Vec::with_capacity(n);
+    for p in points.iter() {
+        pl.push(p.lab[0] as f32);
+        pa.push(p.lab[1] as f32);
+        pb.push(p.lab[2] as f32);
+    }
+    let mut cx = [1.0e30f32; 16];
+    let mut cy = [1.0e30f32; 16];
+    let mut cz = [1.0e30f32; 16];
+    for c in 0..k {
+        cx[c] = centers[c][0] as f32;
+        cy[c] = centers[c][1] as f32;
+        cz[c] = centers[c][2] as f32;
+    }
+    let mut assignments = vec![0u8; n];
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = std::arch::is_x86_feature_detected!("avx2");
     for iteration in 0..10 {
+        let mut sums = [[0.0f64; 3]; 16];
+        let mut weights = [0.0f64; 16];
         let mut changed = false;
-        for (i, p) in points.iter().enumerate() {
-            let mut best = 0usize;
-            let mut best_d = f64::INFINITY;
-            for (c, center) in centers.iter().enumerate() {
-                let d = dist2(p.lab, *center);
-                if d < best_d {
-                    best_d = d;
-                    best = c;
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
+            changed = unsafe {
+                assign_avx2(
+                    points,
+                    &cx,
+                    &cy,
+                    &cz,
+                    &mut assignments,
+                    iteration,
+                    &mut sums,
+                    &mut weights,
+                )
+            };
+        } else {
+            for i in 0..n {
+                let l = pl[i];
+                let a = pa[i];
+                let b = pb[i];
+                let best = nearest_center(l, a, b, &cx, &cy, &cz);
+                if assignments[i] != best as u8 {
+                    if iteration > 0 {
+                        changed = true;
+                    }
+                    assignments[i] = best as u8;
                 }
-            }
-            if assignments[i] != best || iteration == 0 {
-                if assignments[i] != best {
-                    changed = true;
-                }
-                assignments[i] = best;
+                let p = &points[i];
+                let w = p.weight;
+                let lab = p.lab;
+                sums[best][0] += lab[0] * w;
+                sums[best][1] += lab[1] * w;
+                sums[best][2] += lab[2] * w;
+                weights[best] += w;
             }
         }
-
-        let mut sums = vec![[0.0f64; 3]; k];
-        let mut weights = vec![0.0f64; k];
-        for (p, &c) in points.iter().zip(assignments.iter()) {
-            sums[c][0] += p.lab[0] * p.weight;
-            sums[c][1] += p.lab[1] * p.weight;
-            sums[c][2] += p.lab[2] * p.weight;
-            weights[c] += p.weight;
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            for i in 0..n {
+                let l = pl[i];
+                let a = pa[i];
+                let b = pb[i];
+                let best = nearest_center(l, a, b, &cx, &cy, &cz);
+                if assignments[i] != best as u8 {
+                    if iteration > 0 {
+                        changed = true;
+                    }
+                    assignments[i] = best as u8;
+                }
+                let p = &points[i];
+                let w = p.weight;
+                let lab = p.lab;
+                sums[best][0] += lab[0] * w;
+                sums[best][1] += lab[1] * w;
+                sums[best][2] += lab[2] * w;
+                weights[best] += w;
+            }
         }
         let mut max_move = 0.0f64;
         for c in 0..k {
@@ -224,20 +425,20 @@ fn weighted_kmeans(points: &mut [LabPoint], k: usize) -> Vec<(Argb, f64)> {
             ];
             max_move = max_move.max(dist2(centers[c], next).sqrt());
             centers[c] = next;
+            cx[c] = next[0] as f32;
+            cy[c] = next[1] as f32;
+            cz[c] = next[2] as f32;
         }
-        if !changed && iteration > 0 {
-            break;
-        }
-        if max_move < 0.5 && iteration > 0 {
+        if (!changed && iteration > 0) || (max_move < 0.5 && iteration > 0) {
             break;
         }
     }
 
-    let mut weights = vec![0.0f64; k];
+    let mut weights = [0.0f64; 16];
     for (p, &c) in points.iter().zip(assignments.iter()) {
-        weights[c] += p.weight;
+        weights[c as usize] += p.weight;
     }
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(k);
     for c in 0..k {
         if weights[c] <= 0.0 {
             continue;

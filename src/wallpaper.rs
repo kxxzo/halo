@@ -194,11 +194,7 @@ fn read_thumbnail_cache_file(path: &Path) -> Option<DecodedImage> {
     if data.len() != 12 + expected {
         return None;
     }
-    Some(DecodedImage {
-        width,
-        height,
-        data: data[12..].to_vec(),
-    })
+    Some(DecodedImage::new(width, height, data[12..].to_vec()))
 }
 
 fn write_thumbnail_cache_file(dir: &Path, key: &str, image: &DecodedImage) -> Option<()> {
@@ -265,18 +261,10 @@ pub fn decode_thumbnail(path: &Path, target: u32) -> Option<DecodedImage> {
         // full 6K image into RGBA just to shrink it, and is substantially
         // cheaper than a floating-point Triangle resample from full size.
         let resized = img.thumbnail_exact(nw, nh).to_rgba8();
-        return Some(DecodedImage {
-            width: nw,
-            height: nh,
-            data: resized.into_raw(),
-        });
+        return Some(DecodedImage::new(nw, nh, resized.into_raw()));
     }
     let rgba = img.to_rgba8();
-    Some(DecodedImage {
-        width: w,
-        height: h,
-        data: rgba.into_raw(),
-    })
+    Some(DecodedImage::new(w, h, rgba.into_raw()))
 }
 
 fn cached_or_decode_thumbnail(path: &Path, target: u32) -> Option<DecodedImage> {
@@ -600,11 +588,11 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let image = DecodedImage {
-            width: 2,
-            height: 2,
-            data: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
-        };
+        let image = DecodedImage::new(
+            2,
+            2,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+        );
         write_thumbnail_cache_file(&dir, "key", &image).unwrap();
         let loaded = read_thumbnail_cache_file(&dir.join("key.rgba")).unwrap();
         assert_eq!(loaded.width, image.width);

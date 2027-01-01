@@ -96,7 +96,7 @@ impl Gl {
                     .unwrap_or(std::ptr::null())
             })
         };
-        if std::env::var_os("HALO_DEBUG").is_some() {
+        if crate::env_cached!("HALO_DEBUG").is_some() {
             unsafe {
                 eprintln!(
                     "halo: GL renderer: {} ({})",

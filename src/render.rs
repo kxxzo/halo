@@ -162,7 +162,7 @@ struct StageTimer {
 
 impl StageTimer {
     fn new() -> Self {
-        let enabled = std::env::var_os("HALO_STAGE_TRACE").is_some();
+        let enabled = crate::env_cached!("HALO_STAGE_TRACE").is_some();
         if enabled {
             eprintln!("halo: stage begin");
         }
@@ -288,7 +288,7 @@ pub fn draw(shell: &mut Shell, layout: &Layout, full: &mut PixmapMut, damage: Bo
     // outside the pill while its geometry moves.
     clip_to_rounded_pill(full, pill, RADIUS, damage);
 
-    if std::env::var_os("HALO_CLIP_DEBUG").is_some() {
+    if crate::env_cached!("HALO_CLIP_DEBUG").is_some() {
         let (cl, ct, cr, cb) = (
             pill.x.floor() as i64,
             pill.y.floor() as i64,
@@ -319,14 +319,14 @@ pub fn draw(shell: &mut Shell, layout: &Layout, full: &mut PixmapMut, damage: Bo
         }
     }
 
-    if std::env::var_os("HALO_DUMP_CONTENT").is_some() || std::env::var_os("HALO_DUMP_RAW").is_some() {
+    if crate::env_cached!("HALO_DUMP_CONTENT").is_some() || crate::env_cached!("HALO_DUMP_RAW").is_some() {
         let mut copy = Pixmap::new(full.width(), full.height())
             .unwrap_or_else(|| Pixmap::new(1, 1).unwrap());
         copy.data_mut().copy_from_slice(full.data_mut());
-        if let Some(path) = std::env::var_os("HALO_DUMP_CONTENT") {
+        if let Some(path) = crate::env_cached!("HALO_DUMP_CONTENT") {
             let _ = copy.save_png(path);
         }
-        if let Some(path) = std::env::var_os("HALO_DUMP_RAW") {
+        if let Some(path) = crate::env_cached!("HALO_DUMP_RAW") {
             let _ = std::fs::write(path, copy.data());
         }
     }
@@ -373,31 +373,37 @@ fn clip_to_rounded_pill(full: &mut PixmapMut, pill: Rect, radius: f32, damage: B
     let corner_x1 = (pill.x + pill.w - r).ceil() as i32;
     let corner_y0 = (pill.y + r).floor() as i32;
     let corner_y1 = (pill.y + pill.h - r).ceil() as i32;
+    // Only the four rounded corners extend outside the rounded silhouette
+    // within the pill's rectangular bounds. Straight middle rows and the
+    // straight top/bottom bands need no work, so skip them instead of
+    // scanning (and rejecting) every pixel of a tall open island.
+    let left_x1 = x1.min(corner_x0);
+    let right_x0 = x0.max(corner_x1);
     for py in y0..y1 {
+        if py >= corner_y0 && py < corner_y1 {
+            continue;
+        }
         let y = py as f32 + 0.5;
-        let in_mid_y = py >= corner_y0 && py < corner_y1;
-        for px in x0..x1 {
-            let x = px as f32 + 0.5;
-            // Straight middle bands need no distance evaluation.
-            if in_mid_y || (px >= corner_x0 && px < corner_x1) {
-                continue;
-            }
-            let qx = (x - cx).abs() - hx;
-            let qy = (y - cy).abs() - hy;
-            let dist = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
-                + qx.max(qy).min(0.0)
-                - r;
-            let cov = (0.5 - dist).clamp(0.0, 1.0);
-            if cov >= 0.999 {
-                continue;
-            }
-            let i = py as usize * stride + px as usize * 4;
-            if cov <= 0.001 {
-                data[i..i + 4].fill(0);
-            } else {
-                let c = (cov * 256.0).round().clamp(0.0, 256.0) as u32;
-                for k in 0..4 {
-                    data[i + k] = ((data[i + k] as u32 * c + 128) >> 8).min(255) as u8;
+        for (xa, xb) in [(x0, left_x1), (right_x0, x1)] {
+            for px in xa..xb {
+                let x = px as f32 + 0.5;
+                let qx = (x - cx).abs() - hx;
+                let qy = (y - cy).abs() - hy;
+                let dist = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
+                    + qx.max(qy).min(0.0)
+                    - r;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov >= 0.999 {
+                    continue;
+                }
+                let i = py as usize * stride + px as usize * 4;
+                if cov <= 0.001 {
+                    data[i..i + 4].fill(0);
+                } else {
+                    let c = (cov * 256.0).round().clamp(0.0, 256.0) as u32;
+                    for k in 0..4 {
+                        data[i + k] = ((data[i + k] as u32 * c + 128) >> 8).min(255) as u8;
+                    }
                 }
             }
         }
@@ -1809,42 +1815,57 @@ impl<'a> Painter<'a> {
                         .cached_image(&card.path, crate::wallpaper::THUMB_TARGET)
                 {
                     let r = self.local(card.rect);
-                    images::draw_image_cover_rounded_clip(
+                    self.images.draw_cover_rounded_cached(
                         &mut self.pix,
                         &img,
                         (r.x, r.y, r.w, r.h),
                         WALLPAPER_RADIUS,
                         a,
                         self.clip,
-                        round_clip,
+                        Some(round_clip),
                     );
-                    if let Some(palette) = crate::palette::extract(&img) {
-                        const DOT: f32 = 14.0;
-                        const GAP: f32 = 8.0;
-                        let count = palette.len() as f32;
-                        let dots_w = count * DOT + (count - 1.0).max(0.0) * GAP;
-                        let dock_w = dots_w + GAP * 2.0;
-                        let dock_h = DOT + GAP * 2.0;
-                        let dock = Rect::new(
-                            card.rect.x + (card.rect.w - dock_w) / 2.0,
-                            card.rect.y + card.rect.h - GAP - dock_h,
-                            dock_w,
-                            dock_h,
-                        );
-                        self.fill_rect(
-                            dock,
-                            dock_h / 2.0,
-                            theme.pill().scale_alpha(a),
-                        );
-                        let left = dock.x + GAP;
-                        let cy = dock.y + dock.h / 2.0;
-                        for (i, color) in palette.iter().enumerate() {
-                            let x = left + i as f32 * (DOT + GAP);
-                            self.fill_rect(
-                                Rect::new(x, cy - DOT / 2.0, DOT, DOT),
-                                DOT / 2.0,
-                                color.scale_alpha(a),
+                    const DOT: f32 = 14.0;
+                    const GAP: f32 = 8.0;
+                    const MAX_DOTS: f32 = 7.0;
+                    let dock_h = DOT + GAP * 2.0;
+                    let max_dock_w = MAX_DOTS * DOT + (MAX_DOTS - 1.0) * GAP + GAP * 2.0;
+                    let dock_max = Rect::new(
+                        r.x + (r.w - max_dock_w) / 2.0,
+                        r.y + r.h - GAP - dock_h,
+                        max_dock_w,
+                        dock_h,
+                    );
+                    let dock_visible = self.clip.is_none_or(|(cl, ct, cr, cb)| {
+                        dock_max.x < cr
+                            && dock_max.x + dock_max.w > cl
+                            && dock_max.y < cb
+                            && dock_max.y + dock_max.h > ct
+                    });
+                    // Peeking side cards keep their palette dock off-screen
+                    // until they slide toward the centre. Their on-demand
+                    // extraction is unnecessary while the dock cannot be seen.
+                    if dock_visible {
+                        if let Some(palette) = crate::palette::extract(&img) {
+                            let count = palette.len() as f32;
+                            let dots_w = count * DOT + (count - 1.0).max(0.0) * GAP;
+                            let dock_w = dots_w + GAP * 2.0;
+                            let dock = Rect::new(
+                                card.rect.x + (card.rect.w - dock_w) / 2.0,
+                                card.rect.y + card.rect.h - GAP - dock_h,
+                                dock_w,
+                                dock_h,
                             );
+                            self.fill_rect(dock, dock_h / 2.0, theme.pill().scale_alpha(a));
+                            let left = dock.x + GAP;
+                            let cy = dock.y + dock.h / 2.0;
+                            for (i, color) in palette.iter().enumerate() {
+                                let x = left + i as f32 * (DOT + GAP);
+                                self.fill_rect(
+                                    Rect::new(x, cy - DOT / 2.0, DOT, DOT),
+                                    DOT / 2.0,
+                                    color.scale_alpha(a),
+                                );
+                            }
                         }
                     }
                 } else {

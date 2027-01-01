@@ -38,17 +38,7 @@ fn is_palette_swatch(color: Rgba) -> bool {
 /// switching wallpapers.
 pub fn extract(image: &DecodedImage) -> Option<Vec<Rgba>> {
     let analysis = source::analyze_rgba(image, false).ok()?;
-    let theme = scheme::Theme::tonal_spot(analysis.source, true, true, analysis.avg_tone);
-    let m = &theme.m3;
-    let colors = [
-        m.primary,
-        m.primary_container,
-        m.secondary,
-        m.secondary_container,
-        m.tertiary,
-        m.tertiary_container,
-        m.error,
-    ];
+    let colors = scheme::preview_colors(analysis.source);
     let palette: Vec<Rgba> = colors
         .into_iter()
         .map(argb_to_rgba)
@@ -66,11 +56,7 @@ mod tests {
         for _ in 0..16 * 16 {
             data.extend_from_slice(&[r, g, b, 255]);
         }
-        DecodedImage {
-            width: 16,
-            height: 16,
-            data,
-        }
+        DecodedImage::new(16, 16, data)
     }
 
     #[test]

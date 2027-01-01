@@ -61,6 +61,21 @@ pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
+    /// True when every pixel has alpha 255, enabling the faster opaque
+    /// resampling/blitting paths used for photos, album art, and thumbnails.
+    pub opaque: bool,
+}
+
+impl DecodedImage {
+    pub fn new(width: u32, height: u32, data: Vec<u8>) -> Self {
+        let opaque = data.chunks_exact(4).all(|px| px[3] == 255);
+        Self {
+            width,
+            height,
+            data,
+            opaque,
+        }
+    }
 }
 
 impl std::fmt::Debug for DecodedImage {
@@ -120,6 +135,30 @@ struct HeroSprite {
     pixmap: Pixmap,
 }
 
+struct CardKey {
+    image: Arc<DecodedImage>,
+    width: u32,
+    height: u32,
+    radius_bits: u32,
+}
+
+impl CardKey {
+    fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.image, &other.image)
+            && self.width == other.width
+            && self.height == other.height
+            && self.radius_bits == other.radius_bits
+    }
+}
+
+struct CardSprite {
+    key: CardKey,
+    pixmap: Pixmap,
+    last_use: u64,
+}
+
+const MAX_CARD_SPRITES: usize = 6;
+
 pub struct ImageStore {
     index: HashMap<String, PathBuf>,
     lookup: HashMap<String, Option<PathBuf>>,
@@ -137,6 +176,12 @@ pub struct ImageStore {
     /// every frame differs, so draw directly instead of paying for a sprite
     /// cache miss plus blit; only bake a sprite once the geometry repeats.
     hero_pending: Option<HeroKey>,
+    /// Scaled + rounded wallpaper card rasters keyed by image identity and
+    /// display size. Card geometry is constant while the carousel reveals and
+    /// slides, so reusing these turns the expensive per-frame bilinear resample
+    /// into a clipped blit without affecting the on-demand palette extraction.
+    card_sprites: Vec<CardSprite>,
+    card_tick: u64,
 }
 
 impl ImageStore {
@@ -149,6 +194,8 @@ impl ImageStore {
             indexed: false,
             hero_sprite: None,
             hero_pending: None,
+            card_sprites: Vec::new(),
+            card_tick: 0,
         }
     }
 
@@ -231,6 +278,7 @@ impl ImageStore {
         if self.cache_len >= MAX_CACHE_ENTRIES {
             self.cache.clear();
             self.cache_len = 0;
+            self.card_sprites.clear();
         }
         let by_name = self.cache.entry(target.max(1)).or_default();
         if by_name.insert(key, value).is_none() {
@@ -388,6 +436,122 @@ impl ImageStore {
         );
     }
 
+    /// Draw a wallpaper card through the scaled-sprite cache, applying the
+    /// reveal alpha, viewport clip and optional rounded viewport mask at blit
+    /// time. The palette itself is still extracted from the source image on
+    /// demand by the caller.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_cover_rounded_cached(
+        &mut self,
+        dst: &mut PixmapMut,
+        img: &Arc<DecodedImage>,
+        rect: (f32, f32, f32, f32),
+        radius: f32,
+        alpha: f32,
+        clip: Clip,
+        round_clip: Option<(f32, f32, f32, f32, f32)>,
+    ) {
+        let (dx, dy, dw, dh) = rect;
+        if dw <= 0.0
+            || dh <= 0.0
+            || alpha <= 0.0
+            || img.width == 0
+            || img.height == 0
+        {
+            return;
+        }
+        let iw = dw.round().max(1.0) as u32;
+        let ih = dh.round().max(1.0) as u32;
+        if !valid_dimensions(iw, ih) || img.width > 16384 || img.height > 16384 {
+            draw_image_mode(
+                dst,
+                img,
+                rect,
+                radius,
+                alpha,
+                clip,
+                true,
+                0.0,
+                round_clip,
+            );
+            return;
+        }
+        let key = CardKey {
+            image: img.clone(),
+            width: iw,
+            height: ih,
+            radius_bits: radius.to_bits(),
+        };
+        self.card_tick = self.card_tick.wrapping_add(1);
+        let tick = self.card_tick;
+        if let Some(sprite) = self.card_sprites.iter_mut().find(|s| s.key.matches(&key)) {
+            sprite.last_use = tick;
+            blit_premultiplied_rounded(
+                dst,
+                sprite.pixmap.data(),
+                iw,
+                ih,
+                dx.round() as i32,
+                dy.round() as i32,
+                alpha,
+                clip,
+                round_clip,
+            );
+            return;
+        }
+        let Some(mut sprite) = Pixmap::new(iw, ih) else {
+            draw_image_mode(
+                dst,
+                img,
+                rect,
+                radius,
+                alpha,
+                clip,
+                true,
+                0.0,
+                round_clip,
+            );
+            return;
+        };
+        draw_image_mode(
+            &mut sprite.as_mut(),
+            img,
+            (0.0, 0.0, iw as f32, ih as f32),
+            radius,
+            1.0,
+            None,
+            true,
+            0.0,
+            None,
+        );
+        if self.card_sprites.len() >= MAX_CARD_SPRITES {
+            if let Some((idx, _)) = self
+                .card_sprites
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.last_use)
+            {
+                self.card_sprites.swap_remove(idx);
+            }
+        }
+        blit_premultiplied_rounded(
+            dst,
+            sprite.data(),
+            iw,
+            ih,
+            dx.round() as i32,
+            dy.round() as i32,
+            alpha,
+            clip,
+            round_clip,
+        );
+        self.card_sprites.push(CardSprite {
+            key,
+            pixmap: sprite,
+            last_use: tick,
+        });
+    }
+
     /// A tray pixmap arrives as ARGB32 (network byte order, premultiplied or
     /// straight depending on the sender). Convert it to straight RGBA.
     pub fn from_argb32(width: i32, height: i32, data: &[u8]) -> Option<DecodedImage> {
@@ -421,11 +585,7 @@ impl ImageStore {
             }
             out.push(a);
         }
-        Some(DecodedImage {
-            width,
-            height,
-            data: out,
-        })
+        Some(DecodedImage::new(width, height, out))
     }
 }
 
@@ -543,17 +703,9 @@ pub(crate) fn load_image(path: &Path, target: u32) -> Option<DecodedImage> {
         let nw = ((w as f32 * scale).round() as u32).max(1);
         let nh = ((h as f32 * scale).round() as u32).max(1);
         let resized = image::imageops::resize(&rgba, nw, nh, image::imageops::FilterType::Triangle);
-        return Some(DecodedImage {
-            width: nw,
-            height: nh,
-            data: resized.into_raw(),
-        });
+        return Some(DecodedImage::new(nw, nh, resized.into_raw()));
     }
-    Some(DecodedImage {
-        width: w,
-        height: h,
-        data: rgba.into_raw(),
-    })
+    Some(DecodedImage::new(w, h, rgba.into_raw()))
 }
 
 fn load_svg(path: &Path, target: u32) -> Option<DecodedImage> {
@@ -598,11 +750,7 @@ fn load_svg(path: &Path, target: u32) -> Option<DecodedImage> {
             data.push(a);
         }
     }
-    Some(DecodedImage {
-        width: w,
-        height: h,
-        data,
-    })
+    Some(DecodedImage::new(w, h, data))
 }
 
 fn push_rounded_contour(pb: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32, r: f32) {
@@ -708,17 +856,10 @@ pub fn fill_rounded(pixmap: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f
         }
         return;
     }
-    // Large rounded rectangles (the pill, cards, selected rows) dominate
-    // full-screen animation cost when filled through the path rasterizer.
-    // Use a direct scanline fill for them: opaque interior spans are a bulk
-    // store, and only the curved edge pixels need antialiasing.
-    if w * h >= 2048.0 {
-        fill_rounded_scanline(pixmap, x, y, w, h, r, color);
-        return;
-    }
-    if let Some(path) = rounded_rect_path(x, y, w, h, r) {
-        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-    }
+    // Use the direct scanline fill for every rounded rectangle. It bulk-fills
+    // the opaque interior and only antialiases the curved edge rows, avoiding
+    // tiny-skia path allocation/rasterisation even for small palette dots.
+    fill_rounded_scanline(pixmap, x, y, w, h, r, color);
 }
 
 #[inline(always)]
@@ -756,33 +897,49 @@ fn fill_row_full(
     let start = py * stride + px0 as usize * 4;
     let end = py * stride + px1 as usize * 4;
     let row = &mut data[start..end];
+    let n = row.len() / 4;
+    let ptr = row.as_mut_ptr() as *mut u32;
     if a8 == 255 {
-        let px = [r as u8, g as u8, b as u8, 255];
-        for p in row.chunks_exact_mut(4) {
-            p.copy_from_slice(&px);
+        let px = (r | (g << 8) | (b << 16) | (255 << 24)).to_le();
+        for i in 0..n {
+            unsafe { std::ptr::write_unaligned(ptr.add(i), px) };
         }
         return;
     }
     let inv = 255 - a8;
-    let pr = ((r * a8 + 127) / 255) as u8;
-    let pg = ((g * a8 + 127) / 255) as u8;
-    let pb = ((b * a8 + 127) / 255) as u8;
-    let a8b = a8 as u8;
-    let src_px = [pr, pg, pb, a8b];
+    let pr = (r * a8 + 127) / 255;
+    let pg = (g * a8 + 127) / 255;
+    let pb = (b * a8 + 127) / 255;
+    let src_px = (pr | (pg << 8) | (pb << 16) | (a8 << 24)).to_le();
     // Interior rows of the pill/cards sit on a freshly cleared (fully
     // transparent) buffer. Detect that once per row so the write is a plain
-    // pattern fill that LLVM can vectorise, instead of branching per pixel.
-    if row.chunks_exact(4).all(|p| p[3] == 0) {
-        for p in row.chunks_exact_mut(4) {
-            p.copy_from_slice(&src_px);
+    // pattern fill instead of blending every pixel.
+    let mut transparent = true;
+    for i in 0..n {
+        let v = unsafe { std::ptr::read_unaligned(ptr.add(i)) };
+        if (v.to_le() >> 24) != 0 {
+            transparent = false;
+            break;
+        }
+    }
+    if transparent {
+        for i in 0..n {
+            unsafe { std::ptr::write_unaligned(ptr.add(i), src_px) };
         }
         return;
     }
-    for p in row.chunks_exact_mut(4) {
-        p[0] = ((r * a8 + p[0] as u32 * inv + 127) / 255) as u8;
-        p[1] = ((g * a8 + p[1] as u32 * inv + 127) / 255) as u8;
-        p[2] = ((b * a8 + p[2] as u32 * inv + 127) / 255) as u8;
-        p[3] = ((a8 * 255 + p[3] as u32 * inv + 127) / 255) as u8;
+    for i in 0..n {
+        let v = unsafe { std::ptr::read_unaligned(ptr.add(i)) }.to_le();
+        let dr = v & 0xff;
+        let dg = (v >> 8) & 0xff;
+        let db = (v >> 16) & 0xff;
+        let da = (v >> 24) & 0xff;
+        let or = (r * a8 + dr * inv + 127) / 255;
+        let og = (g * a8 + dg * inv + 127) / 255;
+        let ob = (b * a8 + db * inv + 127) / 255;
+        let oa = (a8 * 255 + da * inv + 127) / 255;
+        let out = (or | (og << 8) | (ob << 16) | (oa << 24)).to_le();
+        unsafe { std::ptr::write_unaligned(ptr.add(i), out) };
     }
 }
 
@@ -1094,32 +1251,6 @@ pub fn draw_image_cover(
     draw_image_mode(dst, img, rect, radius, alpha, clip, true, 0.0, None);
 }
 
-/// `draw_image_cover` with an additional rounded-rectangle mask
-/// `(x, y, w, h, radius)` used to round the clipped edges of the peeking
-/// wallpaper carousel cards.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_image_cover_rounded_clip(
-    dst: &mut PixmapMut,
-    img: &DecodedImage,
-    rect: (f32, f32, f32, f32),
-    radius: f32,
-    alpha: f32,
-    clip: Clip,
-    round_clip: (f32, f32, f32, f32, f32),
-) {
-    draw_image_mode(
-        dst,
-        img,
-        rect,
-        radius,
-        alpha,
-        clip,
-        true,
-        0.0,
-        Some(round_clip),
-    );
-}
-
 /// Album-art variant with an animated paused-state effect. `dim` runs from 0
 /// (full colour) to 1 (fully grayscale and slightly darkened), matching QML's
 /// MultiEffect saturation -1 / brightness -0.16 treatment.
@@ -1136,6 +1267,7 @@ pub fn draw_image_cover_dim(
 }
 
 /// Antialiased coverage (0..1) of a pixel centre inside a rounded rectangle.
+#[inline(always)]
 fn rounded_clip_coverage(px: f32, py: f32, clip: (f32, f32, f32, f32, f32)) -> f32 {
     let (x, y, w, h, r) = clip;
     if w <= 0.0 || h <= 0.0 {
@@ -1152,6 +1284,103 @@ fn rounded_clip_coverage(px: f32, py: f32, clip: (f32, f32, f32, f32, f32)) -> f
     let qy = (py - (y + h * 0.5)).abs() - (h * 0.5 - r);
     let dist = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
     (0.5 - dist).clamp(0.0, 1.0)
+}
+
+/// Bilinear sample of four opaque RGBA source pixels, returning packed
+/// little-endian RGBA. On x86-64 the four channels are interpolated in
+/// parallel with 16-bit SSE2 lanes; the weighted sums stay below 65536.
+#[inline(always)]
+unsafe fn bilinear_packed(
+    src: *const u8,
+    i00: usize,
+    i01: usize,
+    i10: usize,
+    i11: usize,
+    fx: u32,
+    ix: u32,
+    fy: u32,
+    iy: u32,
+) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let zero = _mm_setzero_si128();
+        let load = |i: usize| -> __m128i {
+            let px = std::ptr::read_unaligned(src.add(i) as *const i32);
+            _mm_unpacklo_epi8(_mm_cvtsi32_si128(px), zero)
+        };
+        let w_ix = _mm_set1_epi16(ix as i16);
+        let w_fx = _mm_set1_epi16(fx as i16);
+        let w_iy = _mm_set1_epi16(iy as i16);
+        let w_fy = _mm_set1_epi16(fy as i16);
+        let round = _mm_set1_epi16(128);
+        let top = _mm_add_epi16(
+            _mm_add_epi16(
+                _mm_mullo_epi16(load(i00), w_ix),
+                _mm_mullo_epi16(load(i01), w_fx),
+            ),
+            round,
+        );
+        let bottom = _mm_add_epi16(
+            _mm_add_epi16(
+                _mm_mullo_epi16(load(i10), w_ix),
+                _mm_mullo_epi16(load(i11), w_fx),
+            ),
+            round,
+        );
+        let top = _mm_srli_epi16(top, 8);
+        let bottom = _mm_srli_epi16(bottom, 8);
+        let mixed = _mm_add_epi16(
+            _mm_add_epi16(
+                _mm_mullo_epi16(top, w_iy),
+                _mm_mullo_epi16(bottom, w_fy),
+            ),
+            round,
+        );
+        let mixed = _mm_srli_epi16(mixed, 8);
+        let bytes = _mm_packus_epi16(mixed, mixed);
+        return _mm_cvtsi128_si32(bytes) as u32;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        unsafe fn lerp(a: usize, b: usize, wb: u32, wa: u32) -> u32 {
+            (src.add(a) as u32 * wa + src.add(b) as u32 * wb + 128) >> 8
+        }
+        let mut out = 0u32;
+        for c in 0..4 {
+            let top = lerp(i00 + c, i01 + c, fx, ix);
+            let bottom = lerp(i10 + c, i11 + c, fx, ix);
+            let v = (top * iy + bottom * fy + 128) >> 8;
+            out |= (v & 0xff) << (c * 8);
+        }
+        out
+    }
+}
+
+/// Desaturate/darken a packed opaque pixel using fixed-point arithmetic.
+#[inline(always)]
+fn dim_packed(p: u32, dim_q8: u32, inv_q8: u32, dark_q8: u32) -> u32 {
+    let r = p & 0xff;
+    let g = (p >> 8) & 0xff;
+    let b = (p >> 16) & 0xff;
+    let gray = (r * 54 + g * 183 + b * 19 + 128) >> 8;
+    let mix = |c: u32| -> u32 {
+        let v = (gray * dim_q8 + c * inv_q8 + 128) >> 8;
+        ((v * dark_q8 + 128) >> 8).min(255)
+    };
+    mix(r) | (mix(g) << 8) | (mix(b) << 16) | (255 << 24)
+}
+
+#[inline(always)]
+fn store_packed_rgba(dst: *mut u8, packed: u32) {
+    unsafe {
+        std::ptr::write_unaligned(dst as *mut [u8; 4], packed.to_le_bytes());
+    }
+}
+
+#[inline(always)]
+fn unpack_rgb(p: u32) -> (u32, u32, u32) {
+    (p & 0xff, (p >> 8) & 0xff, (p >> 16) & 0xff)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1240,37 +1469,91 @@ fn draw_image_mode(
         return;
     }
 
-    let mask = if radius > 0.0 {
-        let Some(mut mask) = Mask::new(iw, ih) else {
-            return;
-        };
-        if let Some(path) = rounded_rect_path(0.0, 0.0, iw as f32, ih as f32, radius) {
-            mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
-        } else {
-            mask.data_mut().fill(255);
-        }
-        Some(mask)
-    } else {
-        None
-    };
-    let mask_data = mask.as_ref().map(|m| m.data());
     let dst_w = dst.width() as i32;
     let dst_h = dst.height() as i32;
     let src_w = img.width as usize;
     let src_h = img.height as usize;
+    if src_w == 0
+        || src_h == 0
+        || img.data.len() < src_w.saturating_mul(src_h).saturating_mul(4)
+        || dst_w <= 0
+        || dst_h <= 0
+    {
+        return;
+    }
     let src = &img.data;
     let max_x = (src_w - 1) as f32;
     let max_y = (src_h - 1) as f32;
     let alpha255 = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let darken = 1.0 - 0.16 * dim;
+    let dim = dim.clamp(0.0, 1.0);
+    let dim_q8 = (dim * 256.0).round() as u32;
+    let dim_inv_q8 = 256 - dim_q8;
+    let dark_q8 = ((1.0 - 0.16 * dim) * 256.0).round().min(256.0) as u32;
     let data = dst.data_mut();
+    let src_ptr = src.as_ptr();
+    let data_ptr = data.as_mut_ptr();
     let du = sw_view / iw as f32;
     let dv = sh_view / ih as f32;
-    for row in 0..ih {
-        let py = y0 + row as i32;
-        if py < 0 || py >= dst_h || py < cy0 || py >= cy1 {
-            continue;
+
+    // Clamp the loops to the visible destination rectangle instead of testing
+    // every pixel for out-of-bounds or clipping. Peeking wallpaper cards are
+    // mostly outside the viewport, so this skips most of their pixels.
+    let px_min = x0.max(0).max(cx0);
+    let py_min = y0.max(0).max(cy0);
+    let px_max = (x0 + iw as i32).min(dst_w).min(cx1);
+    let py_max = (y0 + ih as i32).min(dst_h).min(cy1);
+    if px_max <= px_min || py_max <= py_min {
+        return;
+    }
+    let col_start = (px_min - x0) as usize;
+    let col_end = (px_max - x0) as usize;
+    let row_start = (py_min - y0) as usize;
+    let row_end = (py_max - y0) as usize;
+
+    // Horizontal source taps depend only on the column, so compute them once
+    // instead of repeating clamps/rounds for every row of a scaled image.
+    struct Tap {
+        a: usize,
+        b: usize,
+        fwd: u32,
+        inv: u32,
+    }
+    let mut xtaps = Vec::with_capacity(col_end - col_start);
+    for col in col_start..col_end {
+        let u = (sx0 + (col as f32 + 0.5) * du - 0.5).clamp(0.0, max_x);
+        let s0 = u.floor() as usize;
+        let s1 = (s0 + 1).min(src_w - 1);
+        let fx = ((u - s0 as f32) * 256.0).round() as u32;
+        xtaps.push(Tap {
+            a: s0 * 4,
+            b: s1 * 4,
+            fwd: fx,
+            inv: 256 - fx,
+        });
+    }
+
+    let card_radius = radius.min(iw as f32 * 0.5).min(ih as f32 * 0.5).max(0.0);
+    let card_bounds = (0.0f32, 0.0f32, iw as f32, ih as f32, card_radius);
+    let card_corner = card_radius.ceil() as i32;
+    let corner_x0 = card_corner.min(iw as i32);
+    let corner_x1 = (iw as i32 - card_corner).max(0);
+    let corner_y0 = card_corner.min(ih as i32);
+    let corner_y1 = (ih as i32 - card_corner).max(0);
+
+    let round = round_clip.map(|(x, y, w, h, r)| {
+        let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+        (x, y, w, h, r, x + r, x + w - r, y + r, y + h - r)
+    });
+    let opaque = img.opaque;
+    let round_covers_cols = match round {
+        Some((rx, _, rw, _, _, _, _, _, _)) => {
+            px_min as f32 + 0.5 >= rx && px_max as f32 - 0.5 <= rx + rw
         }
+        None => true,
+    };
+
+    for row in row_start..row_end {
+        let py = y0 + row as i32;
         let v = (sy0 + (row as f32 + 0.5) * dv - 0.5).clamp(0.0, max_y);
         let sy0i = v.floor() as usize;
         let sy1i = (sy0i + 1).min(src_h - 1);
@@ -1278,77 +1561,162 @@ fn draw_image_mode(
         let iy = 256 - fy;
         let row0 = sy0i * src_w * 4;
         let row1 = sy1i * src_w * 4;
-        for col in 0..iw {
+        let row_has_card_edge = card_radius > 0.0
+            && ((row as i32) < corner_y0 || (row as i32) >= corner_y1);
+        let round_row_mid = match round {
+            Some((_, _, _, _, _, _, _, iy0, iy1)) => {
+                let fy_center = py as f32 + 0.5;
+                fy_center >= iy0 && fy_center <= iy1
+            }
+            None => false,
+        };
+        let simple_row =
+            !row_has_card_edge && (round.is_none() || (round_row_mid && round_covers_cols));
+        if simple_row && opaque && alpha255 == 255 {
+            let row_dst = py as usize * dst_w as usize * 4 + (x0 + col_start as i32) as usize * 4;
+            for col in col_start..col_end {
+                let tap = unsafe { xtaps.get_unchecked(col - col_start) };
+                let mut packed = unsafe {
+                    bilinear_packed(
+                        src_ptr,
+                        row0 + tap.a,
+                        row0 + tap.b,
+                        row1 + tap.a,
+                        row1 + tap.b,
+                        tap.fwd,
+                        tap.inv,
+                        fy,
+                        iy,
+                    )
+                };
+                if dim > 0.0 {
+                    packed = dim_packed(packed, dim_q8, dim_inv_q8, dark_q8);
+                }
+                let idx = row_dst + (col - col_start) * 4;
+                store_packed_rgba(unsafe { data_ptr.add(idx) }, packed);
+            }
+            continue;
+        }
+        for col in col_start..col_end {
             let px = x0 + col as i32;
-            if px < 0 || px >= dst_w || px < cx0 || px >= cx1 {
-                continue;
-            }
-            let mut cover = match mask_data {
-                Some(m) => m[(row * iw + col) as usize] as u32,
-                None => 255,
-            };
-            if cover == 0 {
-                continue;
-            }
-            if let Some(rounded) = round_clip {
-                let cov = rounded_clip_coverage(px as f32 + 0.5, py as f32 + 0.5, rounded);
+            let mut cover = 255u32;
+            if row_has_card_edge
+                && !((col as i32) >= corner_x0 && (col as i32) < corner_x1)
+            {
+                let cov =
+                    rounded_clip_coverage(col as f32 + 0.5, row as f32 + 0.5, card_bounds);
                 if cov <= 0.0 {
                     continue;
                 }
                 if cov < 1.0 {
-                    cover = ((cover as f32 * cov).round() as u32).min(255);
-                    if cover == 0 {
+                    cover = (cov * 255.0).round() as u32;
+                }
+            }
+            if let Some((rx, ry, rw, rh, rr, ix0, ix1, _, _)) = round {
+                let fx_center = px as f32 + 0.5;
+                let covered = if round_row_mid {
+                    fx_center >= rx && fx_center <= rx + rw
+                } else {
+                    fx_center >= ix0 && fx_center <= ix1
+                };
+                if !covered {
+                    let cov = rounded_clip_coverage(
+                        fx_center,
+                        py as f32 + 0.5,
+                        (rx, ry, rw, rh, rr),
+                    );
+                    if cov <= 0.0 {
                         continue;
+                    }
+                    if cov < 1.0 {
+                        cover = ((cover as f32 * cov).round() as u32).min(255);
+                        if cover == 0 {
+                            continue;
+                        }
                     }
                 }
             }
-            let u = (sx0 + (col as f32 + 0.5) * du - 0.5).clamp(0.0, max_x);
-            let sx0i = u.floor() as usize;
-            let sx1i = (sx0i + 1).min(src_w - 1);
-            let fx = ((u - sx0i as f32) * 256.0).round() as u32;
-            let ix = 256 - fx;
-            let i00 = row0 + sx0i * 4;
-            let i01 = row0 + sx1i * 4;
-            let i10 = row1 + sx0i * 4;
-            let i11 = row1 + sx1i * 4;
-            let a00 = src[i00 + 3] as u32;
-            let a01 = src[i01 + 3] as u32;
-            let a10 = src[i10 + 3] as u32;
-            let a11 = src[i11 + 3] as u32;
-            // Interpolate premultiplied RGBA in 8.8 fixed point. The old path
-            // divided every sample back to straight alpha and then multiplied
-            // by alpha again; the destination is premultiplied, so those two
-            // divisions were both unnecessary and dominated animation frames.
-            let at = (a00 * ix + a01 * fx + 128) >> 8;
-            let ab = (a10 * ix + a11 * fx + 128) >> 8;
-            let aa = (at * iy + ab * fy + 128) >> 8;
-            if aa == 0 {
+            let tap = unsafe { xtaps.get_unchecked(col - col_start) };
+            let i00 = row0 + tap.a;
+            let i01 = row0 + tap.b;
+            let i10 = row1 + tap.a;
+            let i11 = row1 + tap.b;
+            let fx = tap.fwd;
+            let ix = tap.inv;
+            let (mut pr, mut pg, mut pb, aa);
+            if opaque {
+                let mut packed = unsafe {
+                    bilinear_packed(
+                        src_ptr,
+                        i00,
+                        i01,
+                        i10,
+                        i11,
+                        fx,
+                        ix,
+                        fy,
+                        iy,
+                    )
+                };
+                if dim > 0.0 {
+                    packed = dim_packed(packed, dim_q8, dim_inv_q8, dark_q8);
+                }
+                let (r, g, b) = unpack_rgb(packed);
+                pr = r;
+                pg = g;
+                pb = b;
+                aa = 255;
+            } else {
+                let a00 = unsafe { *src_ptr.add(i00 + 3) as u32 };
+                let a01 = unsafe { *src_ptr.add(i01 + 3) as u32 };
+                let a10 = unsafe { *src_ptr.add(i10 + 3) as u32 };
+                let a11 = unsafe { *src_ptr.add(i11 + 3) as u32 };
+                // Interpolate premultiplied RGBA in 8.8 fixed point.
+                let at = (a00 * ix + a01 * fx + 128) >> 8;
+                let ab = (a10 * ix + a11 * fx + 128) >> 8;
+                aa = (at * iy + ab * fy + 128) >> 8;
+                if aa == 0 {
+                    continue;
+                }
+                let sample = |px: usize, a: u32| unsafe { *src_ptr.add(px) as u32 * a };
+                let rt = (sample(i00, a00) * ix + sample(i01, a01) * fx + 128) >> 8;
+                let rb = (sample(i10, a10) * ix + sample(i11, a11) * fx + 128) >> 8;
+                let rq = (rt * iy + rb * fy + 128) >> 8;
+                let gt = (sample(i00 + 1, a00) * ix + sample(i01 + 1, a01) * fx + 128) >> 8;
+                let gb = (sample(i10 + 1, a10) * ix + sample(i11 + 1, a11) * fx + 128) >> 8;
+                let gq = (gt * iy + gb * fy + 128) >> 8;
+                let bt = (sample(i00 + 2, a00) * ix + sample(i01 + 2, a01) * fx + 128) >> 8;
+                let bb = (sample(i10 + 2, a10) * ix + sample(i11 + 2, a11) * fx + 128) >> 8;
+                let bq = (bt * iy + bb * fy + 128) >> 8;
+                pr = (rq + 127) / 255;
+                pg = (gq + 127) / 255;
+                pb = (bq + 127) / 255;
+            }
+            if dim > 0.0 {
+                let packed = pr | (pg << 8) | (pb << 16) | (aa << 24);
+                let packed = dim_packed(packed, dim_q8, dim_inv_q8, dark_q8);
+                let (r, g, b) = unpack_rgb(packed);
+                pr = r;
+                pg = g;
+                pb = b;
+            }
+            let idx = ((py * dst_w + px) * 4) as usize;
+            if opaque && alpha255 == 255 && cover == 255 {
+                unsafe {
+                    *data_ptr.add(idx) = pr as u8;
+                    *data_ptr.add(idx + 1) = pg as u8;
+                    *data_ptr.add(idx + 2) = pb as u8;
+                    *data_ptr.add(idx + 3) = 255;
+                }
                 continue;
             }
-            let rt = (src[i00] as u32 * a00 * ix + src[i01] as u32 * a01 * fx + 128) >> 8;
-            let rb = (src[i10] as u32 * a10 * ix + src[i11] as u32 * a11 * fx + 128) >> 8;
-            let rq = (rt * iy + rb * fy + 128) >> 8;
-            let gt = (src[i00 + 1] as u32 * a00 * ix + src[i01 + 1] as u32 * a01 * fx + 128) >> 8;
-            let gb = (src[i10 + 1] as u32 * a10 * ix + src[i11 + 1] as u32 * a11 * fx + 128) >> 8;
-            let gq = (gt * iy + gb * fy + 128) >> 8;
-            let bt = (src[i00 + 2] as u32 * a00 * ix + src[i01 + 2] as u32 * a01 * fx + 128) >> 8;
-            let bb = (src[i10 + 2] as u32 * a10 * ix + src[i11 + 2] as u32 * a11 * fx + 128) >> 8;
-            let bq = (bt * iy + bb * fy + 128) >> 8;
-            let (mut pr, mut pg, mut pb) = (
-                (rq + 127) / 255,
-                (gq + 127) / 255,
-                (bq + 127) / 255,
-            );
-            if dim > 0.0 {
-                let rf = pr as f32;
-                let gf = pg as f32;
-                let bf = pb as f32;
-                let gray = rf * 0.2126 + gf * 0.7152 + bf * 0.0722;
-                pr = ((rf + (gray - rf) * dim) * darken).round().clamp(0.0, 255.0) as u32;
-                pg = ((gf + (gray - gf) * dim) * darken).round().clamp(0.0, 255.0) as u32;
-                pb = ((bf + (gray - bf) * dim) * darken).round().clamp(0.0, 255.0) as u32;
-            }
-            let e = if alpha255 == 255 {
+            let e = if opaque {
+                if alpha255 == 255 {
+                    cover
+                } else {
+                    (cover * alpha255 + 127) / 255
+                }
+            } else if alpha255 == 255 {
                 (aa * cover + 127) / 255
             } else {
                 (((aa * cover + 127) / 255) * alpha255 + 127) / 255
@@ -1357,14 +1725,17 @@ fn draw_image_mode(
                 continue;
             }
             let inv = 255 - e;
-            let idx = ((py * dst_w + px) * 4) as usize;
-            data[idx] = ((pr * e + data[idx] as u32 * inv + 127) / 255).min(255) as u8;
-            data[idx + 1] =
-                ((pg * e + data[idx + 1] as u32 * inv + 127) / 255).min(255) as u8;
-            data[idx + 2] =
-                ((pb * e + data[idx + 2] as u32 * inv + 127) / 255).min(255) as u8;
-            data[idx + 3] =
-                ((e * 255 + data[idx + 3] as u32 * inv + 127) / 255).min(255) as u8;
+            unsafe {
+                let dr = *data_ptr.add(idx) as u32;
+                let dg = *data_ptr.add(idx + 1) as u32;
+                let db = *data_ptr.add(idx + 2) as u32;
+                let da = *data_ptr.add(idx + 3) as u32;
+                *data_ptr.add(idx) = ((pr * e + dr * inv + 127) / 255).min(255) as u8;
+                *data_ptr.add(idx + 1) = ((pg * e + dg * inv + 127) / 255).min(255) as u8;
+                *data_ptr.add(idx + 2) = ((pb * e + db * inv + 127) / 255).min(255) as u8;
+                *data_ptr.add(idx + 3) =
+                    ((e * 255 + da * inv + 127) / 255).min(255) as u8;
+            }
         }
     }
 }
@@ -1433,25 +1804,40 @@ fn blit_1to1(
             }
         }
     } else {
+        let f = (alpha.clamp(0.0, 1.0) * 256.0).round().clamp(0.0, 256.0) as u32;
+        if f == 0 {
+            return;
+        }
         for sy in row0..row1 {
             let py = y0 + sy as i32;
             let src_row = sy * sw * 4;
             let dst_row = py as usize * dw * 4;
             for sx in col0..col1 {
                 let si = src_row + sx * 4;
-                let a = src[si + 3] as f32 * alpha;
-                if a <= 0.0 {
+                let sa = src[si + 3] as u32;
+                if sa == 0 {
                     continue;
                 }
-                let inv = 255.0 - a;
+                let a8 = (sa * f + 127) / 256;
+                if a8 == 0 {
+                    continue;
+                }
+                let inv = 255 - a8;
                 let di = dst_row + (x0 + sx as i32) as usize * 4;
-                data[di] = ((src[si] as f32 * a + data[di] as f32 * inv) / 255.0).min(255.0) as u8;
-                data[di + 1] =
-                    ((src[si + 1] as f32 * a + data[di + 1] as f32 * inv) / 255.0).min(255.0) as u8;
-                data[di + 2] =
-                    ((src[si + 2] as f32 * a + data[di + 2] as f32 * inv) / 255.0).min(255.0) as u8;
+                data[di] =
+                    ((src[si] as u32 * a8 + data[di] as u32 * inv + 127) / 255).min(255) as u8;
+                data[di + 1] = ((src[si + 1] as u32 * a8
+                    + data[di + 1] as u32 * inv
+                    + 127)
+                    / 255)
+                    .min(255) as u8;
+                data[di + 2] = ((src[si + 2] as u32 * a8
+                    + data[di + 2] as u32 * inv
+                    + 127)
+                    / 255)
+                    .min(255) as u8;
                 data[di + 3] =
-                    (a + data[di + 3] as f32 * inv / 255.0).min(255.0) as u8;
+                    ((a8 * 255 + data[di + 3] as u32 * inv + 127) / 255).min(255) as u8;
             }
         }
     }
@@ -1570,6 +1956,153 @@ fn blit_premultiplied(
                     (sb + (data[di + 2] as u32 * inv + 128) / 256).min(255) as u8;
                 data[di + 3] =
                     (sa8 + (data[di + 3] as u32 * inv + 128) / 256).min(255) as u8;
+            }
+        }
+    }
+}
+
+/// Blit a premultiplied RGBA sprite with an extra alpha, rectangle clip, and
+/// optional rounded outer clip (the wallpaper viewport silhouette).
+#[allow(clippy::too_many_arguments)]
+fn blit_premultiplied_rounded(
+    dst: &mut PixmapMut,
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    x0: i32,
+    y0: i32,
+    alpha: f32,
+    clip: Clip,
+    round_clip: Option<(f32, f32, f32, f32, f32)>,
+) {
+    let Some((rx, ry, rw, rh, rr)) = round_clip else {
+        blit_premultiplied(dst, src, sw, sh, x0, y0, alpha, clip);
+        return;
+    };
+    let alpha = alpha.clamp(0.0, 1.0);
+    let f = (alpha * 256.0).round() as u32;
+    if f == 0 || sw == 0 || sh == 0 {
+        return;
+    }
+    let needed = match (sw as usize)
+        .checked_mul(sh as usize)
+        .and_then(|n| n.checked_mul(4))
+    {
+        Some(n) => n,
+        None => return,
+    };
+    if src.len() < needed {
+        return;
+    }
+    let dst_w = dst.width() as i32;
+    let dst_h = dst.height() as i32;
+    let (cx0, cy0, cx1, cy1) = clip
+        .map(|(cl, ct, cr, cb)| {
+            (
+                cl.floor() as i32,
+                ct.floor() as i32,
+                cr.ceil() as i32,
+                cb.ceil() as i32,
+            )
+        })
+        .unwrap_or((i32::MIN, i32::MIN, i32::MAX, i32::MAX));
+    let px0 = x0.max(0).max(cx0);
+    let py0 = y0.max(0).max(cy0);
+    let px1 = (x0 + sw as i32).min(dst_w).min(cx1);
+    let py1 = (y0 + sh as i32).min(dst_h).min(cy1);
+    if px1 <= px0 || py1 <= py0 {
+        return;
+    }
+    let rr = rr.min(rw * 0.5).min(rh * 0.5).max(0.0);
+    let rx0 = rx + rr;
+    let rx1 = rx + rw - rr;
+    let ry0 = ry + rr;
+    let ry1 = ry + rh - rr;
+    let bounds = (rx, ry, rw, rh, rr);
+    let sw_usize = sw as usize;
+    let dw = dst.width() as usize;
+    let data = dst.data_mut();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = data.as_mut_ptr();
+    for sy in (py0 - y0) as usize..(py1 - y0) as usize {
+        let py = y0 + sy as i32;
+        let fy_center = py as f32 + 0.5;
+        let mid_y = fy_center >= ry0 && fy_center <= ry1;
+        let src_row = sy * sw_usize * 4;
+        let dst_row = py as usize * dw * 4;
+        for sx in (px0 - x0) as usize..(px1 - x0) as usize {
+            let px = x0 + sx as i32;
+            let fx_center = px as f32 + 0.5;
+            let covered = if mid_y {
+                fx_center >= rx && fx_center <= rx + rw
+            } else {
+                fx_center >= rx0 && fx_center <= rx1
+            };
+            let cover = if covered {
+                255u32
+            } else {
+                let cov = rounded_clip_coverage(fx_center, fy_center, bounds);
+                if cov <= 0.0 {
+                    continue;
+                }
+                (cov * 255.0).round() as u32
+            };
+            let si = src_row + sx * 4;
+            let sa = unsafe { *src_ptr.add(si + 3) as u32 };
+            if sa == 0 {
+                continue;
+            }
+            let e = if cover == 255 {
+                (sa * f + 127) / 256
+            } else {
+                let sa2 = (sa * cover + 127) / 255;
+                (sa2 * f + 127) / 256
+            };
+            if e == 0 {
+                continue;
+            }
+            let di = dst_row + (x0 as usize + sx) * 4;
+            unsafe {
+                if e >= 255 {
+                    *dst_ptr.add(di) = *src_ptr.add(si);
+                    *dst_ptr.add(di + 1) = *src_ptr.add(si + 1);
+                    *dst_ptr.add(di + 2) = *src_ptr.add(si + 2);
+                    *dst_ptr.add(di + 3) = 255;
+                    continue;
+                }
+                let sr = (*src_ptr.add(si) as u32 * f + 127) / 256;
+                let sg = (*src_ptr.add(si + 1) as u32 * f + 127) / 256;
+                let sb = (*src_ptr.add(si + 2) as u32 * f + 127) / 256;
+                // Card sprites drawn during the reveal mostly land on the
+                // freshly cleared viewport. Store the scaled premultiplied
+                // sprite directly there instead of reading and blending four
+                // zero bytes per pixel.
+                if *dst_ptr.add(di + 3) == 0 {
+                    if cover == 255 {
+                        *dst_ptr.add(di) = sr as u8;
+                        *dst_ptr.add(di + 1) = sg as u8;
+                        *dst_ptr.add(di + 2) = sb as u8;
+                        *dst_ptr.add(di + 3) = e as u8;
+                    } else {
+                        *dst_ptr.add(di) = ((sr * cover + 127) / 255).min(255) as u8;
+                        *dst_ptr.add(di + 1) = ((sg * cover + 127) / 255).min(255) as u8;
+                        *dst_ptr.add(di + 2) = ((sb * cover + 127) / 255).min(255) as u8;
+                        *dst_ptr.add(di + 3) = e as u8;
+                    }
+                    continue;
+                }
+                let inv = 256 - e;
+                *dst_ptr.add(di) =
+                    (sr + (*dst_ptr.add(di) as u32 * inv + 128) / 256).min(255) as u8;
+                *dst_ptr.add(di + 1) = (sg
+                    + (*dst_ptr.add(di + 1) as u32 * inv + 128) / 256)
+                    .min(255) as u8;
+                *dst_ptr.add(di + 2) = (sb
+                    + (*dst_ptr.add(di + 2) as u32 * inv + 128) / 256)
+                    .min(255) as u8;
+                *dst_ptr.add(di + 3) = (e
+                    + (*dst_ptr.add(di + 3) as u32 * inv + 128) / 256)
+                    .min(255) as u8;
             }
         }
     }

@@ -86,6 +86,10 @@ pub fn linearized(rgb_component: u8) -> f64 {
     linearized_table()[rgb_component as usize]
 }
 
+pub(super) fn linearized_lut() -> &'static [f64; 256] {
+    linearized_table()
+}
+
 /// Linear RGB (0..100) to sRGB component (0..255).
 pub fn delinearized(rgb_component: f64) -> u8 {
     let thresholds = delinearized_thresholds();
@@ -105,6 +109,29 @@ fn lab_f(t: f64) -> f64 {
     } else {
         (kappa * t + 16.0) / 116.0
     }
+}
+
+/// Interpolated lookup table for `lab_f`. Palette analysis converts thousands
+/// of quantised thumbnail colours to Lab; replacing each `cbrt` with a table
+/// lookup keeps the conversion accurate to <1e-4 while removing libm calls
+/// from the hot path.
+fn lab_f_lut() -> &'static [f64; 2049] {
+    static TABLE: OnceLock<[f64; 2049]> = OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|i| lab_f(i as f64 / 2048.0)))
+}
+
+fn lab_f_fast(t: f64) -> f64 {
+    if !(t > 0.0) {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let table = lab_f_lut();
+    let x = t * 2048.0;
+    let i = x as usize;
+    let frac = x - i as f64;
+    table[i] + (table[i + 1] - table[i]) * frac
 }
 
 fn lab_invf(ft: f64) -> f64 {
@@ -169,10 +196,16 @@ pub fn lstar_from_argb(argb: Argb) -> f64 {
 
 /// CIE L*a*b* (D65) from an sRGB color.
 pub fn lab_from_argb(argb: Argb) -> [f64; 3] {
-    let xyz = xyz_from_argb(argb);
-    let fx = lab_f(xyz[0] / WHITE_POINT_D65[0]);
-    let fy = lab_f(xyz[1] / WHITE_POINT_D65[1]);
-    let fz = lab_f(xyz[2] / WHITE_POINT_D65[2]);
+    let lut = linearized_table();
+    let r = lut[(argb >> 16) as usize & 0xff];
+    let g = lut[(argb >> 8) as usize & 0xff];
+    let b = lut[argb as usize & 0xff];
+    let x = SRGB_TO_XYZ[0][0] * r + SRGB_TO_XYZ[0][1] * g + SRGB_TO_XYZ[0][2] * b;
+    let y = SRGB_TO_XYZ[1][0] * r + SRGB_TO_XYZ[1][1] * g + SRGB_TO_XYZ[1][2] * b;
+    let z = SRGB_TO_XYZ[2][0] * r + SRGB_TO_XYZ[2][1] * g + SRGB_TO_XYZ[2][2] * b;
+    let fx = lab_f_fast(x / WHITE_POINT_D65[0]);
+    let fy = lab_f_fast(y / WHITE_POINT_D65[1]);
+    let fz = lab_f_fast(z / WHITE_POINT_D65[2]);
     [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
 }
 

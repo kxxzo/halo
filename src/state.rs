@@ -1118,8 +1118,8 @@ impl Shell {
     }
 
     pub fn new(cfg: Config, tx: Sender<AppEvent>) -> Self {
-        let dbg = std::env::var_os("HALO_DEBUG").is_some() || std::env::var_os("HALO_MEM_TRACE").is_some();
-        let mem = std::env::var_os("HALO_MEM_TRACE").is_some();
+        let dbg = crate::env_cached!("HALO_DEBUG").is_some() || crate::env_cached!("HALO_MEM_TRACE").is_some();
+        let mem = crate::env_cached!("HALO_MEM_TRACE").is_some();
         if dbg { eprintln!("halo: loading theme{}", if mem { format!(" [{}]", rss_tag()) } else { String::new() }); }
         let theme = theme::load();
         if dbg { eprintln!("halo: loading fonts{}", if mem { format!(" [{}]", rss_tag()) } else { String::new() }); }
@@ -2636,7 +2636,7 @@ impl Shell {
             || self.menu_close_at.is_some()
             || self.osd.is_some()
             || self.launcher.splash.is_some();
-        if redraw && std::env::var_os("HALO_DEBUG").is_some() {
+        if redraw && crate::env_cached!("HALO_DEBUG").is_some() {
             use std::sync::atomic::{AtomicU64, Ordering};
             static N: AtomicU64 = AtomicU64::new(0);
             let n = N.fetch_add(1, Ordering::Relaxed) + 1;
@@ -4034,7 +4034,7 @@ impl Shell {
     // Input
 
     pub fn pointer_enter(&mut self, x: f32, y: f32) {
-        if std::env::var_os("HALO_DEBUG").is_some() {
+        if crate::env_cached!("HALO_DEBUG").is_some() {
             eprintln!("halo: pointer enter {x:.1},{y:.1}");
         }
         self.pointer = (x, y);
@@ -4045,7 +4045,7 @@ impl Shell {
     }
 
     pub fn pointer_leave(&mut self, now: Instant) {
-        if std::env::var_os("HALO_DEBUG").is_some() {
+        if crate::env_cached!("HALO_DEBUG").is_some() {
             eprintln!("halo: pointer leave");
         }
         self.clear_hover(now);

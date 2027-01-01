@@ -144,7 +144,7 @@ fn mmap_font(path: &PathBuf) -> Option<MappedFont> {
 }
 
 fn load_font(path: &PathBuf) -> Option<Font> {
-    let dbg = std::env::var_os("HALO_DEBUG").is_some();
+    let dbg = crate::env_cached!("HALO_DEBUG").is_some();
     if dbg { eprintln!("halo: mapping font {}", path.display()); }
     let font = if let Some(data) = mmap_font(path) {
         if dbg { eprintln!("halo: parsed font {} ({} bytes mapped)", path.display(), data.len()); }

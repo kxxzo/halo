@@ -325,11 +325,7 @@ fn decode_pixels(
             out.push(a);
         }
     }
-    Some(Arc::new(DecodedImage {
-        width,
-        height,
-        data: out,
-    }))
+    Some(Arc::new(DecodedImage::new(width, height, out)))
 }
 
 fn is_remote(path: &str) -> bool {
