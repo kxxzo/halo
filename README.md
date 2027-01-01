@@ -74,8 +74,9 @@ These replace the old `qs ipc call ...` bindings.
   wallpaper from `~/.cache/current_wallpaper` starts centered, and Enter or a
   click closes the switcher after applying through `awww` across active
   outputs and regenerating the palette with `iris`. Each card shows the
-  Material 3 palette that wallpaper will produce as a strip along its bottom
-  edge; it is computed from the decoded thumbnail on demand without caching.
+  Material 3 palette that wallpaper will produce as centered dots near its
+  bottom edge; they are computed from the decoded thumbnail on demand without
+  caching.
 - Palette reloads live from `~/.cache/iris/colors.json`; `bgs` is read from
   `~/.cache/iris/colors-quickshell.qml` (Qt `#AARRGGBB`).
 - `vendor/fontdue` is patched to rasterize glyphs lazily. Upstream parses every

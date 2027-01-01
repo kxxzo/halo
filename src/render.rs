@@ -1819,25 +1819,21 @@ impl<'a> Painter<'a> {
                         round_clip,
                     );
                     if let Some(palette) = crate::palette::extract(&img) {
-                        const PALETTE_HEIGHT: f32 = 18.0;
-                        let strip = self.local(Rect::new(
-                            card.rect.x,
-                            card.rect.y + card.rect.h - PALETTE_HEIGHT,
-                            card.rect.w,
-                            PALETTE_HEIGHT,
-                        ));
-                        images::draw_palette_strip(
-                            &mut self.pix,
-                            strip.x,
-                            strip.y,
-                            strip.w,
-                            strip.h,
-                            &palette,
-                            a,
-                            self.clip,
-                            (r.x, r.y, r.w, r.h, WALLPAPER_RADIUS),
-                            Some(round_clip),
-                        );
+                        const DOT: f32 = 9.0;
+                        const GAP: f32 = 6.0;
+                        const BOTTOM: f32 = 11.0;
+                        let count = palette.len() as f32;
+                        let total = count * DOT + (count - 1.0).max(0.0) * GAP;
+                        let left = card.rect.x + (card.rect.w - total) / 2.0;
+                        let cy = card.rect.y + card.rect.h - BOTTOM - DOT / 2.0;
+                        for (i, color) in palette.iter().enumerate() {
+                            let x = left + i as f32 * (DOT + GAP);
+                            self.fill_rect(
+                                Rect::new(x, cy - DOT / 2.0, DOT, DOT),
+                                DOT / 2.0,
+                                color.scale_alpha(a),
+                            );
+                        }
                     }
                 } else {
                     self.fill_rect(
