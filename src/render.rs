@@ -1821,11 +1821,30 @@ impl<'a> Painter<'a> {
                     if let Some(palette) = crate::palette::extract(&img) {
                         const DOT: f32 = 14.0;
                         const GAP: f32 = 8.0;
-                        const BOTTOM: f32 = 14.0;
+                        let dock_h = DOT + GAP * 2.0;
+                        let dock = Rect::new(
+                            card.rect.x,
+                            card.rect.y + card.rect.h - dock_h,
+                            card.rect.w,
+                            dock_h,
+                        );
+                        let local_dock = self.local(dock);
+                        images::fill_bottom_band_clipped(
+                            &mut self.pix,
+                            local_dock.x,
+                            local_dock.y,
+                            local_dock.w,
+                            local_dock.h,
+                            theme.surface_container,
+                            a,
+                            self.clip,
+                            (r.x, r.y, r.w, r.h, WALLPAPER_RADIUS),
+                            Some(round_clip),
+                        );
                         let count = palette.len() as f32;
                         let total = count * DOT + (count - 1.0).max(0.0) * GAP;
                         let left = card.rect.x + (card.rect.w - total) / 2.0;
-                        let cy = card.rect.y + card.rect.h - BOTTOM - DOT / 2.0;
+                        let cy = card.rect.y + card.rect.h - GAP - DOT / 2.0;
                         for (i, color) in palette.iter().enumerate() {
                             let x = left + i as f32 * (DOT + GAP);
                             self.fill_rect(
