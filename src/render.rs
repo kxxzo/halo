@@ -1834,7 +1834,7 @@ impl<'a> Painter<'a> {
                         self.fill_rect(
                             dock,
                             dock_h / 2.0,
-                            theme.surface_container.scale_alpha(a),
+                            theme.pill().scale_alpha(a),
                         );
                         let left = dock.x + GAP;
                         let cy = dock.y + dock.h / 2.0;
