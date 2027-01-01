@@ -1818,6 +1818,27 @@ impl<'a> Painter<'a> {
                         self.clip,
                         round_clip,
                     );
+                    if let Some(palette) = crate::palette::extract(&img) {
+                        const PALETTE_HEIGHT: f32 = 18.0;
+                        let strip = self.local(Rect::new(
+                            card.rect.x,
+                            card.rect.y + card.rect.h - PALETTE_HEIGHT,
+                            card.rect.w,
+                            PALETTE_HEIGHT,
+                        ));
+                        images::draw_palette_strip(
+                            &mut self.pix,
+                            strip.x,
+                            strip.y,
+                            strip.w,
+                            strip.h,
+                            &palette,
+                            a,
+                            self.clip,
+                            (r.x, r.y, r.w, r.h, WALLPAPER_RADIUS),
+                            Some(round_clip),
+                        );
+                    }
                 } else {
                     self.fill_rect(
                         card.rect,

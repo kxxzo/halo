@@ -7,6 +7,7 @@ mod ipc;
 mod launcher;
 mod media;
 mod notifications;
+mod palette;
 mod render;
 mod state;
 mod text;
