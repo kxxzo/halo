@@ -1819,9 +1819,9 @@ impl<'a> Painter<'a> {
                         round_clip,
                     );
                     if let Some(palette) = crate::palette::extract(&img) {
-                        const DOT: f32 = 9.0;
-                        const GAP: f32 = 6.0;
-                        const BOTTOM: f32 = 11.0;
+                        const DOT: f32 = 14.0;
+                        const GAP: f32 = 8.0;
+                        const BOTTOM: f32 = 14.0;
                         let count = palette.len() as f32;
                         let total = count * DOT + (count - 1.0).max(0.0) * GAP;
                         let left = card.rect.x + (card.rect.w - total) / 2.0;
