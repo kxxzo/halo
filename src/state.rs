@@ -695,7 +695,10 @@ pub struct VolumeLayout {
     pub radius: f32,
     pub track: Rect,
     pub mute: Rect,
-    pub glyph: Icon,
+    /// Static off/mute glyph, or `None` when the procedural speaker at
+    /// `level` should be drawn.
+    pub glyph: Option<Icon>,
+    pub level: f32,
     pub percent: String,
     pub muted: bool,
     pub display: f32,
@@ -714,7 +717,8 @@ pub struct SharedIconLayout {
     pub alpha: f32,
     pub search_primary: bool,
     pub muted: bool,
-    pub volume_icon: Icon,
+    pub volume_icon: Option<Icon>,
+    pub volume_level: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -2928,29 +2932,23 @@ impl Shell {
         }
     }
 
-    /// Current volume glyph from the animated level, matching the original
-    /// Halo thresholded icon set.
-    fn volume_glyph_icon(&self, now: Instant) -> Icon {
+    /// Current volume glyph state from the animated level. At zero/not-ready
+    /// and muted states the original static glyph is shown; otherwise the
+    /// returned level drives the growing wave semicircles.
+    fn volume_display(&self, now: Instant) -> (Option<Icon>, f32) {
         let percent_value = if self.drag == Drag::Volume {
             self.drag_value
         } else {
             self.anims.volume.value(now)
         };
         if !self.volume.ready {
-            Icon::VolumeZero
+            (Some(Icon::VolumeZero), 0.0)
         } else if self.volume.muted {
-            Icon::VolumeMute
+            (Some(Icon::VolumeMute), 0.0)
+        } else if (percent_value * 100.0).round() as i32 == 0 {
+            (Some(Icon::VolumeZero), 0.0)
         } else {
-            let p = (percent_value * 100.0).round() as i32;
-            if p == 0 {
-                Icon::VolumeZero
-            } else if p < 34 {
-                Icon::VolumeLow
-            } else if p < 67 {
-                Icon::VolumeMedium
-            } else {
-                Icon::VolumeHigh
-            }
+            (None, percent_value.clamp(0.0, 1.0))
         }
     }
 
@@ -2973,7 +2971,7 @@ impl Shell {
         let cy = field.y + field.h / 2.0;
         let size = 18.0 + (16.0 - 18.0) * progress;
         let alpha = ((1.0 - progress) + layout.volume_reveal).clamp(0.0, 1.0);
-        let volume_icon = self.volume_glyph_icon(now);
+        let (volume_icon, volume_level) = self.volume_display(now);
         layout.shared_icon = Some(SharedIconLayout {
             progress,
             cx,
@@ -2983,6 +2981,7 @@ impl Shell {
             search_primary: *primary,
             muted: self.volume.muted,
             volume_icon,
+            volume_level,
         });
     }
 
@@ -3030,7 +3029,7 @@ impl Shell {
         } else {
             format!("{}%", (percent_value * 100.0).round() as i32)
         };
-        let glyph = self.volume_glyph_icon(now);
+        let (glyph, level) = self.volume_display(now);
         if morph > 0.05 && reveal > 0.05 {
             // Register the slider before the mute button so the button keeps
             // priority if the expanded slider target touches its edge.
@@ -3049,6 +3048,7 @@ impl Shell {
             track,
             mute,
             glyph,
+            level,
             percent,
             muted: self.volume.muted,
             display: percent_value,

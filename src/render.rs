@@ -1053,14 +1053,22 @@ impl<'a> Painter<'a> {
             WEIGHT_MEDIUM
         };
         if layout.shared_icon.is_none() {
-            self.icon(
-                vol.glyph,
-                vol.mute.x + vol.mute.w / 2.0,
-                vol.mute.y + vol.mute.h / 2.0,
-                16.0,
-                glyph_color.scale_alpha(alpha),
-                volume_weight,
-            );
+            let cx = vol.mute.x + vol.mute.w / 2.0;
+            let cy = vol.mute.y + vol.mute.h / 2.0;
+            let color = glyph_color.scale_alpha(alpha);
+            if let Some(glyph) = vol.glyph {
+                self.icon(glyph, cx, cy, 16.0, color, volume_weight);
+            } else {
+                self.icons.draw_volume(
+                    &mut self.pix,
+                    vol.level,
+                    cx - self.ox,
+                    cy - self.oy,
+                    16.0,
+                    color,
+                    self.clip,
+                );
+            }
         }
         let percent_lh = self.fonts.line_height(15.0, true);
         self.text_right(
@@ -1248,11 +1256,11 @@ impl<'a> Painter<'a> {
         };
         let base = search_color.lerp(volume_color, p);
         let color = base.scale_alpha(icon.alpha);
-        self.icons.draw_morph(
+        self.icons.draw_search_volume_morph(
             &mut self.pix,
-            Icon::Search,
-            icon.volume_icon,
             p,
+            icon.volume_icon,
+            icon.volume_level,
             icon.cx - self.ox,
             icon.cy - self.oy,
             icon.size,

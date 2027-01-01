@@ -133,7 +133,8 @@ These replace the old `qs ipc call ...` bindings.
   still morphs its triangle into the two pause bars through blended signed
   distance fields rather than cross-fading two glyphs. The shared launcher
   search / hover volume leading icon morphs the magnifier into the live volume
-  glyph the same way.
+  glyph the same way. The volume speaker's semicircular waves grow outward
+  continuously as the level rises instead of switching between fixed glyphs.
   App/theme artwork and emoji remain images and color glyphs.
 - Damage tracking: each frame clears and paints only the union of the previous
   and new painted bounds (padded 3 px) and sends `wl_surface.damage_buffer` for

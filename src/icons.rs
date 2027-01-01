@@ -31,9 +31,6 @@ pub enum Icon {
     Close,
     Trash,
     VolumeZero,
-    VolumeLow,
-    VolumeMedium,
-    VolumeHigh,
     VolumeMute,
     Previous,
     Play,
@@ -49,7 +46,7 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 27] = [
+    pub const ALL: [Icon; 24] = [
         Icon::Search,
         Icon::ChevronRight,
         Icon::Calculator,
@@ -63,9 +60,6 @@ impl Icon {
         Icon::Close,
         Icon::Trash,
         Icon::VolumeZero,
-        Icon::VolumeLow,
-        Icon::VolumeMedium,
-        Icon::VolumeHigh,
         Icon::VolumeMute,
         Icon::Previous,
         Icon::Play,
@@ -94,9 +88,6 @@ impl Icon {
             Icon::Close => include_str!("../assets/icons/close.svg"),
             Icon::Trash => include_str!("../assets/icons/trash.svg"),
             Icon::VolumeZero => include_str!("../assets/icons/volume-zero.svg"),
-            Icon::VolumeLow => include_str!("../assets/icons/volume-low.svg"),
-            Icon::VolumeMedium => include_str!("../assets/icons/volume-medium.svg"),
-            Icon::VolumeHigh => include_str!("../assets/icons/volume-high.svg"),
             Icon::VolumeMute => include_str!("../assets/icons/volume-mute.svg"),
             Icon::Previous => include_str!("../assets/icons/previous.svg"),
             Icon::Play => include_str!("../assets/icons/play.svg"),
@@ -116,10 +107,72 @@ fn weight_key(_weight: f32) -> u8 {
     0
 }
 
+/// Original Halo volume glyph geometry on the 1000-unit font grid. The
+/// speaker sits in its high-volume position; the wave layers are scaled
+/// outward from the speaker as the volume rises and the whole composition is
+/// recentered horizontally so the low/medium/high endpoints match the old
+/// font glyphs.
+const VOLUME_LEVELS: u8 = 64;
+const VOLUME_SPEAKER: &str =
+    "M125 375L125 625L291 625L500 834L500 166L291 375L125 375Z";
+const VOLUME_WAVE: &str = "M688 500Q688 445 659.5 400Q631 355 584 332L584 666Q631 645 659.5 600Q688 555 688 500Z";
+const VOLUME_OUTER: &str = "M584 135L584 221Q674 248 732.5 325Q791 402 791 500Q791 598 732.5 675Q674 752 584 779L584 865Q666 845 732.5 792.5Q799 740 837 664Q875 588 875 500Q875 412 837 336Q799 260 732.5 207.5Q666 155 584 135Z";
+
+fn volume_svg(level_q: u8) -> String {
+    let level = level_q.min(VOLUME_LEVELS) as f32 / VOLUME_LEVELS as f32;
+    // 0..50% grows the inner filled semicircle outward; 50..100% grows the
+    // outer ring wave outward after it.
+    let inner = (level / 0.5).clamp(0.0, 1.0);
+    let outer = ((level - 0.5) / 0.5).clamp(0.0, 1.0);
+    let width_growth = 188.0 * inner + 187.0 * outer;
+    let shift = 187.5 - width_growth * 0.5;
+    let mut svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" height=\"1000\" viewBox=\"0 0 1000 1000\" width=\"1000\"><g transform=\"translate({shift:.2} 0)\"><path d=\"{VOLUME_SPEAKER}\"/>"
+    );
+    if inner > 0.0001 {
+        svg.push_str(&format!(
+            "<g transform=\"translate(584 500) scale({inner:.4}) translate(-584 -500)\"><path d=\"{VOLUME_WAVE}\"/></g>"
+        ));
+    }
+    if outer > 0.0001 {
+        svg.push_str(&format!(
+            "<g transform=\"translate(584 500) scale({outer:.4}) translate(-584 -500)\"><path d=\"{VOLUME_OUTER}\"/></g>"
+        ));
+    }
+    svg.push_str("</g></svg>");
+    svg
+}
+
 struct Mask {
     width: u32,
     height: u32,
     alpha: Vec<u8>,
+}
+
+fn rasterize_tree(tree: &resvg::usvg::Tree, size: u32) -> Option<Mask> {
+    let svg_size = tree.size();
+    let max_side = svg_size.width().max(svg_size.height());
+    if !max_side.is_finite() || max_side <= 0.0 {
+        return None;
+    }
+    let scale = size as f32 / max_side;
+    let width = (svg_size.width() * scale).round().max(1.0) as u32;
+    let height = (svg_size.height() * scale).round().max(1.0) as u32;
+    let mut pixmap = Pixmap::new(width, height)?;
+    resvg::render(tree, Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    let alpha: Vec<u8> = pixmap
+        .data()
+        .chunks_exact(4)
+        .map(|pixel| pixel[3])
+        .collect();
+    if alpha.iter().all(|&a| a == 0) {
+        return None;
+    }
+    Some(Mask {
+        width,
+        height,
+        alpha,
+    })
 }
 
 pub struct IconStore {
@@ -127,6 +180,10 @@ pub struct IconStore {
     masks: HashMap<(Icon, u32, u8), Option<Mask>>,
     morph_masks: HashMap<(Icon, Icon, u32, u8), Option<Mask>>,
     sd_fields: HashMap<(Icon, u8), Option<Vec<f32>>>,
+    volume_trees: HashMap<u8, Option<resvg::usvg::Tree>>,
+    volume_masks: HashMap<(u32, u8), Option<Mask>>,
+    volume_sd_fields: HashMap<u8, Option<Vec<f32>>>,
+    search_volume_masks: HashMap<(u32, u8, u8), Option<Mask>>,
 }
 
 impl IconStore {
@@ -136,6 +193,10 @@ impl IconStore {
             masks: HashMap::new(),
             morph_masks: HashMap::new(),
             sd_fields: HashMap::new(),
+            volume_trees: HashMap::new(),
+            volume_masks: HashMap::new(),
+            volume_sd_fields: HashMap::new(),
+            search_volume_masks: HashMap::new(),
         }
     }
 
@@ -148,30 +209,54 @@ impl IconStore {
             )
             .ok()
         });
-        let tree = tree.as_ref()?;
-        let svg_size = tree.size();
-        let max_side = svg_size.width().max(svg_size.height());
-        if !max_side.is_finite() || max_side <= 0.0 {
-            return None;
+        rasterize_tree(tree.as_ref()?, size)
+    }
+
+    fn rasterize_volume(&mut self, size: u32, level_q: u8) -> Option<Mask> {
+        let tree = self.volume_trees.entry(level_q).or_insert_with(|| {
+            let svg = volume_svg(level_q);
+            resvg::usvg::Tree::from_str(
+                &svg,
+                &resvg::usvg::Options::default(),
+                &resvg::usvg::Resolvers::default(),
+            )
+            .ok()
+        });
+        rasterize_tree(tree.as_ref()?, size)
+    }
+
+    /// Draw the speaker with its wave semicircles grown to `level` (0..1).
+    /// Masks are cached per displayed size and 1/64 level bucket.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_volume(
+        &mut self,
+        dst: &mut PixmapMut,
+        level: f32,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        color: Rgba,
+        clip: Clip,
+    ) {
+        if color.a == 0
+            || !size.is_finite()
+            || size <= 0.0
+            || !level.is_finite()
+            || !cx.is_finite()
+            || !cy.is_finite()
+        {
+            return;
         }
-        let scale = size as f32 / max_side;
-        let width = (svg_size.width() * scale).round().max(1.0) as u32;
-        let height = (svg_size.height() * scale).round().max(1.0) as u32;
-        let mut pixmap = Pixmap::new(width, height)?;
-        resvg::render(tree, Transform::from_scale(scale, scale), &mut pixmap.as_mut());
-        let alpha: Vec<u8> = pixmap
-            .data()
-            .chunks_exact(4)
-            .map(|pixel| pixel[3])
-            .collect();
-        if alpha.iter().all(|&a| a == 0) {
-            return None;
+        let size_px = size.round().clamp(1.0, 256.0) as u32;
+        let level_q = (level.clamp(0.0, 1.0) * VOLUME_LEVELS as f32).round() as u8;
+        let key = (size_px, level_q);
+        if !self.volume_masks.contains_key(&key) {
+            let mask = self.rasterize_volume(size_px, level_q);
+            self.volume_masks.insert(key, mask);
         }
-        Some(Mask {
-            width,
-            height,
-            alpha,
-        })
+        if let Some(Some(mask)) = self.volume_masks.get(&key) {
+            draw_mask(dst, mask, cx, cy, color, clip);
+        }
     }
 
     /// Draw an icon centered at `(cx, cy)` in local surface coordinates.
@@ -335,6 +420,42 @@ fn sample_sd(field: &[f32], u: f32, v: f32) -> f32 {
     top * (1.0 - fy) + bot * fy
 }
 
+fn blend_sd_fields(
+    source: &[f32],
+    target: &[f32],
+    size: u32,
+    progress_q: u8,
+) -> Option<Mask> {
+    let progress = progress_q.min(32) as f32 / 32.0;
+    let scale_source = SD_RES as f32 / size as f32;
+    let scale_to_px = 1.0 / scale_source;
+    let mut alpha = vec![0u8; (size * size) as usize];
+    let mut any = false;
+    for py in 0..size {
+        let v = (py as f32 + 0.5) * scale_source - 0.5;
+        for px in 0..size {
+            let u = (px as f32 + 0.5) * scale_source - 0.5;
+            let ds = sample_sd(source, u, v);
+            let dt = sample_sd(target, u, v);
+            let d = ds + (dt - ds) * progress;
+            let coverage = (0.5 - d * scale_to_px).clamp(0.0, 1.0);
+            let a = (coverage * 255.0).round() as u8;
+            if a != 0 {
+                any = true;
+            }
+            alpha[(py * size + px) as usize] = a;
+        }
+    }
+    if !any {
+        return None;
+    }
+    Some(Mask {
+        width: size,
+        height: size,
+        alpha,
+    })
+}
+
 impl IconStore {
     fn sd_field(&mut self, icon: Icon, weight_q: u8) -> Option<&[f32]> {
         let key = (icon, weight_q);
@@ -347,6 +468,18 @@ impl IconStore {
         self.sd_fields.get(&key).and_then(|field| field.as_deref())
     }
 
+    fn sd_field_volume(&mut self, level_q: u8) -> Option<&[f32]> {
+        if !self.volume_sd_fields.contains_key(&level_q) {
+            let field = self
+                .rasterize_volume(SD_RES as u32, level_q)
+                .and_then(|mask| sdf_from_mask(&mask));
+            self.volume_sd_fields.insert(level_q, field);
+        }
+        self.volume_sd_fields
+            .get(&level_q)
+            .and_then(|field| field.as_deref())
+    }
+
     fn rasterize_morph(
         &mut self,
         from: Icon,
@@ -354,7 +487,6 @@ impl IconStore {
         size: u32,
         progress_q: u8,
     ) -> Option<Mask> {
-        let progress = progress_q.min(32) as f32 / 32.0;
         if self.sd_field(from, 0).is_none() {
             return None;
         }
@@ -363,33 +495,24 @@ impl IconStore {
         }
         let source = self.sd_fields.get(&(from, 0))?.as_deref()?;
         let target = self.sd_fields.get(&(to, 0))?.as_deref()?;
-        let scale_source = SD_RES as f32 / size as f32;
-        let scale_to_px = 1.0 / scale_source;
-        let mut alpha = vec![0u8; (size * size) as usize];
-        let mut any = false;
-        for py in 0..size {
-            let v = (py as f32 + 0.5) * scale_source - 0.5;
-            for px in 0..size {
-                let u = (px as f32 + 0.5) * scale_source - 0.5;
-                let ds = sample_sd(source, u, v);
-                let dt = sample_sd(target, u, v);
-                let d = ds + (dt - ds) * progress;
-                let coverage = (0.5 - d * scale_to_px).clamp(0.0, 1.0);
-                let a = (coverage * 255.0).round() as u8;
-                if a != 0 {
-                    any = true;
-                }
-                alpha[(py * size + px) as usize] = a;
-            }
-        }
-        if !any {
+        blend_sd_fields(source, target, size, progress_q)
+    }
+
+    fn rasterize_search_volume_morph(
+        &mut self,
+        level_q: u8,
+        size: u32,
+        progress_q: u8,
+    ) -> Option<Mask> {
+        if self.sd_field(Icon::Search, 0).is_none() {
             return None;
         }
-        Some(Mask {
-            width: size,
-            height: size,
-            alpha,
-        })
+        if self.sd_field_volume(level_q).is_none() {
+            return None;
+        }
+        let search = self.sd_fields.get(&(Icon::Search, 0))?.as_deref()?;
+        let volume = self.volume_sd_fields.get(&level_q)?.as_deref()?;
+        blend_sd_fields(search, volume, size, progress_q)
     }
 
     /// Morph one icon into another by blending cached signed-distance fields
@@ -425,6 +548,48 @@ impl IconStore {
             self.morph_masks.insert(key, mask);
         }
         if let Some(Some(mask)) = self.morph_masks.get(&key) {
+            draw_mask(dst, mask, cx, cy, color, clip);
+        }
+    }
+
+    /// Morph the launcher Search magnifier into either a static volume glyph
+    /// or the live procedural volume icon at `target_level`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_search_volume_morph(
+        &mut self,
+        dst: &mut PixmapMut,
+        progress: f32,
+        target_icon: Option<Icon>,
+        target_level: f32,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        color: Rgba,
+        clip: Clip,
+    ) {
+        if let Some(icon) = target_icon {
+            self.draw_morph(dst, Icon::Search, icon, progress, cx, cy, size, color, clip);
+            return;
+        }
+        if color.a == 0
+            || !size.is_finite()
+            || size <= 0.0
+            || !progress.is_finite()
+            || !target_level.is_finite()
+            || !cx.is_finite()
+            || !cy.is_finite()
+        {
+            return;
+        }
+        let size_px = size.round().clamp(1.0, 256.0) as u32;
+        let level_q = (target_level.clamp(0.0, 1.0) * VOLUME_LEVELS as f32).round() as u8;
+        let progress_q = (progress.clamp(0.0, 1.0) * 32.0).round() as u8;
+        let key = (size_px, level_q, progress_q);
+        if !self.search_volume_masks.contains_key(&key) {
+            let mask = self.rasterize_search_volume_morph(level_q, size_px, progress_q);
+            self.search_volume_masks.insert(key, mask);
+        }
+        if let Some(Some(mask)) = self.search_volume_masks.get(&key) {
             draw_mask(dst, mask, cx, cy, color, clip);
         }
     }
@@ -504,23 +669,16 @@ mod tests {
     }
 
     #[test]
-    fn restored_volume_icons_are_distinct_shapes() {
+    fn volume_waves_grow_with_level() {
         let mut store = IconStore::new();
-        let icons = [
-            Icon::VolumeZero,
-            Icon::VolumeLow,
-            Icon::VolumeMedium,
-            Icon::VolumeHigh,
-            Icon::VolumeMute,
-        ];
-        let mut inks = Vec::new();
-        for icon in icons {
-            let mask = store.rasterize(icon, 48, 0).unwrap();
-            let total = ink(&mask);
-            assert!(total > 0);
-            assert!(!inks.contains(&total), "duplicate volume icon {icon:?}");
-            inks.push(total);
-        }
+        let low = store.rasterize_volume(48, 8).unwrap();
+        let medium = store.rasterize_volume(48, 32).unwrap();
+        let high = store.rasterize_volume(48, 64).unwrap();
+        assert!(ink(&low) > 0);
+        assert!(ink(&medium) > ink(&low));
+        assert!(ink(&high) > ink(&medium));
+        let zero = store.rasterize_volume(48, 0).unwrap();
+        assert!(ink(&zero) > 0);
     }
 
     #[test]
@@ -545,13 +703,13 @@ mod tests {
     fn search_volume_morph_matches_both_static_endpoints() {
         let mut store = IconStore::new();
         let search_ref = store.rasterize(Icon::Search, 25, 0).unwrap();
-        let volume_ref = store.rasterize(Icon::VolumeHigh, 22, 0).unwrap();
+        let volume_ref = store.rasterize_volume(22, 64).unwrap();
         let search = store
-            .rasterize_morph(Icon::Search, Icon::VolumeHigh, 25, 0)
+            .rasterize_search_volume_morph(64, 25, 0)
             .unwrap();
         assert!(ink(&search) > 0);
         let volume = store
-            .rasterize_morph(Icon::Search, Icon::VolumeHigh, 22, 32)
+            .rasterize_search_volume_morph(64, 22, 32)
             .unwrap();
         assert!(ink(&volume) > 0);
         let a = ink(&search) as f64;
@@ -561,7 +719,7 @@ mod tests {
         let d = ink(&volume_ref) as f64;
         assert!((c - d).abs() / d.max(1.0) < 0.2, "volume mismatch {c} vs {d}");
         let mid = store
-            .rasterize_morph(Icon::Search, Icon::VolumeHigh, 25, 16)
+            .rasterize_search_volume_morph(64, 25, 16)
             .unwrap();
         assert!(ink(&mid) > 0);
     }
