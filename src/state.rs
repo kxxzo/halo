@@ -9,7 +9,7 @@ use smithay_client_toolkit::seat::keyboard::{Keysym, Modifiers};
 
 use crate::config::Config;
 use crate::hyprland::{self, HyprEvent};
-use crate::icons::{Icon, IconStore, WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR};
+use crate::icons::{Icon, IconStore};
 use tiny_skia::Pixmap;
 
 use crate::images::{DecodedImage, ImageStore};
@@ -558,8 +558,6 @@ pub struct Anims {
     pub hero_opacity: Spring,
     pub osd: Spring,
     pub volume: Spring,
-    /// Muted slash visibility, eased independently from the level spring.
-    pub volume_mute: Spring,
     pub media_progress: Spring,
     /// Paused artwork desaturation/darkening, animated on play-state changes.
     pub media_dim: Spring,
@@ -591,7 +589,6 @@ impl Anims {
             hero_opacity: Spring::opacity(0.0),
             osd: Spring::opacity(0.0),
             volume: Spring::selection(0.0),
-            volume_mute: Spring::opacity(0.0),
             media_progress: Spring::selection(0.0),
             media_dim: Spring::opacity(0.0),
             media_play: Spring::selection(0.0),
@@ -627,7 +624,6 @@ impl Anims {
         self.hero_opacity.step(now);
         self.osd.step(now);
         self.volume.step(now);
-        self.volume_mute.step(now);
         self.media_progress.step(now);
         self.media_dim.step(now);
         self.media_play.step(now);
@@ -655,7 +651,6 @@ impl Anims {
             || self.hero_opacity.active(now)
             || self.osd.active(now)
             || self.volume.active(now)
-            || self.volume_mute.active(now)
             || self.media_progress.active(now)
             || self.media_dim.active(now)
             || self.media_play.active(now)
@@ -701,10 +696,6 @@ pub struct VolumeLayout {
     pub track: Rect,
     pub mute: Rect,
     pub glyph: Icon,
-    /// Independent volume wave layer opacities, easing between level states.
-    pub waves: [f32; 2],
-    /// Muted slash opacity.
-    pub mute_opacity: f32,
     pub percent: String,
     pub muted: bool,
     pub display: f32,
@@ -721,12 +712,9 @@ pub struct SharedIconLayout {
     pub cy: f32,
     pub size: f32,
     pub alpha: f32,
-    pub search_weight: f32,
-    pub volume_weight: f32,
     pub search_primary: bool,
     pub muted: bool,
-    pub waves: [f32; 2],
-    pub mute_opacity: f32,
+    pub volume_icon: Icon,
 }
 
 #[derive(Clone, Debug)]
@@ -1234,10 +1222,6 @@ impl Shell {
         shell.anims.width.jump(w);
         shell.anims.height.jump(h);
         shell.anims.volume.jump(shell.volume.volume);
-        shell
-            .anims
-            .volume_mute
-            .jump(if shell.volume.muted { 1.0 } else { 0.0 });
         shell.anims.ws_widths[0].jump(WS_WIDTH_ACTIVE);
         shell.anims.ws_active[0].jump(1.0);
         shell.anims.volume_reveal.jump(0.0);
@@ -2635,11 +2619,6 @@ impl Shell {
                 now,
             );
         }
-        self.anims.volume_mute.set(
-            if self.volume.muted { 1.0 } else { 0.0 },
-            self.motion(150.0),
-            now,
-        );
 
         let redraw = was_dirty
             || self.dirty
@@ -2949,36 +2928,30 @@ impl Shell {
         }
     }
 
-    /// Current volume glyph overlay layers (two waves and muted slash) from
-    /// the animated level. Shared by the volume card and the search/volume
-    /// morph so the target always reflects the live volume state.
-    fn volume_glyph_layers(&self, now: Instant) -> ([f32; 2], f32) {
+    /// Current volume glyph from the animated level, matching the original
+    /// Halo thresholded icon set.
+    fn volume_glyph_icon(&self, now: Instant) -> Icon {
         let percent_value = if self.drag == Drag::Volume {
             self.drag_value
         } else {
             self.anims.volume.value(now)
         };
-        let level = if self.volume.ready && !self.volume.muted {
-            percent_value.clamp(0.0, 1.0)
+        if !self.volume.ready {
+            Icon::VolumeZero
+        } else if self.volume.muted {
+            Icon::VolumeMute
         } else {
-            0.0
-        };
-        let wave = |lo: f32, hi: f32| {
-            let t = ((level - lo) / (hi - lo)).clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        };
-        let mute_opacity = if self.volume.ready && self.volume.muted {
-            self.anims.volume_mute.value(now).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        (
-            [
-                wave(0.03, 0.22) * (1.0 - mute_opacity),
-                wave(0.30, 0.56) * (1.0 - mute_opacity),
-            ],
-            mute_opacity,
-        )
+            let p = (percent_value * 100.0).round() as i32;
+            if p == 0 {
+                Icon::VolumeZero
+            } else if p < 34 {
+                Icon::VolumeLow
+            } else if p < 67 {
+                Icon::VolumeMedium
+            } else {
+                Icon::VolumeHigh
+            }
+        }
     }
 
     fn layout_shared_icon(&self, layout: &mut Layout, now: Instant) {
@@ -2993,34 +2966,23 @@ impl Shell {
         }
         let progress = layout.control_morph.clamp(0.0, 1.0);
         let field = launcher.search_rect;
-        // Search glyph box is inset 10 px and drawn at 25 px; the volume mute
-        // button is inset 8 px and drawn at 22 px. Both are vertically centered.
+        // Search glyph box is inset 10 px and drawn at 18 px; the volume mute
+        // button is inset 8 px and drawn at 16 px. Both are vertically centered.
         let cx = (glyph_rect.x + glyph_rect.w / 2.0)
             + ((field.x + 22.0) - (glyph_rect.x + glyph_rect.w / 2.0)) * progress;
         let cy = field.y + field.h / 2.0;
-        let size = 25.0 + (22.0 - 25.0) * progress;
+        let size = 18.0 + (16.0 - 18.0) * progress;
         let alpha = ((1.0 - progress) + layout.volume_reveal).clamp(0.0, 1.0);
-        let (waves, mute_opacity) = self.volume_glyph_layers(now);
-        let mute_hover = self.hover_action == Some(Action::VolumeMute);
-        let volume_weight = if mute_hover {
-            WEIGHT_BOLD
-        } else if self.volume.muted {
-            WEIGHT_REGULAR
-        } else {
-            WEIGHT_MEDIUM
-        };
+        let volume_icon = self.volume_glyph_icon(now);
         layout.shared_icon = Some(SharedIconLayout {
             progress,
             cx,
             cy,
             size,
             alpha,
-            search_weight: if *primary { WEIGHT_MEDIUM } else { WEIGHT_REGULAR },
-            volume_weight,
             search_primary: *primary,
             muted: self.volume.muted,
-            waves,
-            mute_opacity,
+            volume_icon,
         });
     }
 
@@ -3068,7 +3030,7 @@ impl Shell {
         } else {
             format!("{}%", (percent_value * 100.0).round() as i32)
         };
-        let (waves, mute_opacity) = self.volume_glyph_layers(now);
+        let glyph = self.volume_glyph_icon(now);
         if morph > 0.05 && reveal > 0.05 {
             // Register the slider before the mute button so the button keeps
             // priority if the expanded slider target touches its edge.
@@ -3086,9 +3048,7 @@ impl Shell {
             radius,
             track,
             mute,
-            glyph: Icon::VolumeZero,
-            waves,
-            mute_opacity,
+            glyph,
             percent,
             muted: self.volume.muted,
             display: percent_value,
@@ -3145,15 +3105,15 @@ impl Shell {
         };
         let mut controls = Vec::new();
         let buttons = [
-            (Action::MediaPrevious, Icon::Previous, 20.0, mv.can_previous, false),
+            (Action::MediaPrevious, Icon::Previous, 18.0, mv.can_previous, false),
             (
                 Action::MediaPlay,
                 if mv.playing { Icon::Pause } else { Icon::Play },
-                22.0,
+                20.0,
                 mv.can_toggle,
                 true,
             ),
-            (Action::MediaNext, Icon::Next, 20.0, mv.can_next, false),
+            (Action::MediaNext, Icon::Next, 18.0, mv.can_next, false),
         ];
         let gap = 20.0;
         let box_w = 44.0;

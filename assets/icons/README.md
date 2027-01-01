@@ -1,7 +1,8 @@
 # Built-in icons
 
-Most glyphs are derived from Google Material Symbols Rounded
-(https://fonts.google.com/icons, Apache License 2.0), fetched at weight 100
-so Halo can expose a continuous rounded weight range via cached stroke masks.
-Playback and checked controls use the filled defaults. The volume wave layers
-and mute slash share the same rounded 24 px grid and animate independently.
+These are the original Nerd Font glyph icons used by earlier Halo releases,
+converted from the Maple Mono Normal NF CN Bold/Regular outlines to standalone
+SVGs. The square em viewBox keeps each glyph centered on its original ink
+bounds so sizing and placement match the font-rendered icons. Checkbox and
+radio controls keep the regular weight; the rest use bold. The volume glyphs
+cover the same off/low/medium/high/mute thresholds as before.

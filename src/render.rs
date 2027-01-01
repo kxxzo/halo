@@ -782,7 +782,7 @@ impl<'a> Painter<'a> {
                 Icon::Bell,
                 cx,
                 badge.y + badge.h / 2.0,
-                17.0,
+                12.0,
                 theme.on_secondary_container.scale_alpha(alpha),
                 WEIGHT_MEDIUM,
             );
@@ -922,7 +922,7 @@ impl<'a> Painter<'a> {
                 Icon::Bell,
                 icon_cx,
                 icon_cy,
-                18.0,
+                13.0,
                 theme.on_secondary_container.scale_alpha(alpha),
                 WEIGHT_REGULAR,
             );
@@ -994,7 +994,7 @@ impl<'a> Painter<'a> {
             Icon::Close,
             close.x + close.w / 2.0,
             close.y + close.h / 2.0,
-            18.0,
+            13.0,
             color.scale_alpha(alpha),
             if card.close_hover {
                 WEIGHT_MEDIUM
@@ -1053,42 +1053,14 @@ impl<'a> Painter<'a> {
             WEIGHT_MEDIUM
         };
         if layout.shared_icon.is_none() {
-            let icon_cx = vol.mute.x + vol.mute.w / 2.0;
-            let icon_cy = vol.mute.y + vol.mute.h / 2.0;
-            let icon_color = glyph_color.scale_alpha(alpha);
             self.icon(
                 vol.glyph,
-                icon_cx,
-                icon_cy,
-                22.0,
-                icon_color,
+                vol.mute.x + vol.mute.w / 2.0,
+                vol.mute.y + vol.mute.h / 2.0,
+                16.0,
+                glyph_color.scale_alpha(alpha),
                 volume_weight,
             );
-            for (icon, wave_alpha) in [
-                (Icon::VolumeWave1, vol.waves[0]),
-                (Icon::VolumeWave2, vol.waves[1]),
-            ] {
-                if wave_alpha > 0.001 {
-                    self.icon(
-                        icon,
-                        icon_cx,
-                        icon_cy,
-                        22.0,
-                        icon_color.scale_alpha(wave_alpha),
-                        volume_weight,
-                    );
-                }
-            }
-            if vol.mute_opacity > 0.001 {
-                self.icon(
-                    Icon::VolumeMute,
-                    icon_cx,
-                    icon_cy,
-                    22.0,
-                    icon_color.scale_alpha(vol.mute_opacity),
-                    volume_weight,
-                );
-            }
         }
         let percent_lh = self.fonts.line_height(15.0, true);
         self.text_right(
@@ -1200,20 +1172,17 @@ impl<'a> Painter<'a> {
                     WEIGHT_REGULAR
                 };
                 if matches!(control.glyph, Icon::Play | Icon::Pause) {
-                    // Morph the triangle into the two pause capsules using the
-                    // animated geometry blend, with the same fade-coupled
-                    // weight behaviour as the rest of the icon set.
-                    let color = color.scale_alpha(a);
-                    let presence = color.a as f32 / 255.0;
-                    let animated_weight = weight * (0.58 + 0.42 * presence.clamp(0.0, 1.0));
-                    self.icons.draw_play_morph(
+                    // Morph the play triangle into the pause bars by blending
+                    // their cached signed-distance fields.
+                    self.icons.draw_morph(
                         &mut self.pix,
+                        Icon::Play,
+                        Icon::Pause,
                         media.play_progress,
                         cx - self.ox,
                         cy - self.oy,
-                        control.size + 2.0,
-                        color,
-                        animated_weight,
+                        control.size,
+                        color.scale_alpha(a),
                         self.clip,
                     );
                 } else {
@@ -1221,7 +1190,7 @@ impl<'a> Painter<'a> {
                         control.glyph,
                         cx,
                         cy,
-                        control.size + 2.0,
+                        control.size,
                         color.scale_alpha(a),
                         weight,
                     );
@@ -1250,7 +1219,7 @@ impl<'a> Painter<'a> {
                     control.glyph,
                     cx,
                     cy,
-                    control.size + 2.0,
+                    control.size,
                     color.scale_alpha(a),
                     weight,
                 );
@@ -1279,49 +1248,17 @@ impl<'a> Painter<'a> {
         };
         let base = search_color.lerp(volume_color, p);
         let color = base.scale_alpha(icon.alpha);
-        let presence = color.a as f32 / 255.0;
-        let settle = 0.58 + 0.42 * presence.clamp(0.0, 1.0);
-        self.icons.draw_search_volume_morph(
+        self.icons.draw_morph(
             &mut self.pix,
+            Icon::Search,
+            icon.volume_icon,
             p,
             icon.cx - self.ox,
             icon.cy - self.oy,
             icon.size,
             color,
-            icon.search_weight * settle,
-            icon.volume_weight * settle,
             self.clip,
         );
-        if p > 0.001 {
-            let layer_alpha = icon.alpha * p;
-            for (glyph, wave) in [
-                (Icon::VolumeWave1, icon.waves[0]),
-                (Icon::VolumeWave2, icon.waves[1]),
-            ] {
-                let a = wave * layer_alpha;
-                if a > 0.001 {
-                    self.icon(
-                        glyph,
-                        icon.cx,
-                        icon.cy,
-                        icon.size,
-                        volume_color.scale_alpha(a),
-                        icon.volume_weight,
-                    );
-                }
-            }
-            let mute = icon.mute_opacity * layer_alpha;
-            if mute > 0.001 {
-                self.icon(
-                    Icon::VolumeMute,
-                    icon.cx,
-                    icon.cy,
-                    icon.size,
-                    volume_color.scale_alpha(mute),
-                    icon.volume_weight,
-                );
-            }
-        }
     }
 
     fn draw_launcher_cell(&mut self, cell: &EmojiCellLayout, a: f32) {
@@ -1445,7 +1382,7 @@ impl<'a> Painter<'a> {
                         *icon,
                         rect.x + rect.w / 2.0,
                         rect.y + rect.h / 2.0,
-                        25.0,
+                        18.0,
                         color.scale_alpha(search_alpha),
                         if *primary { WEIGHT_MEDIUM } else { WEIGHT_REGULAR },
                     );
@@ -1571,7 +1508,7 @@ impl<'a> Painter<'a> {
                     *glyph,
                     rect.x + rect.w / 2.0,
                     rect.y + rect.h / 2.0,
-                    rect.w * 0.82,
+                    rect.w * 0.58,
                     theme.primary,
                     WEIGHT_SPLASH,
                 );
@@ -1651,7 +1588,7 @@ impl<'a> Painter<'a> {
                         *icon,
                         icon_rect.x + icon_rect.w / 2.0,
                         icon_rect.y + icon_rect.h / 2.0,
-                        if row.image { 26.0 } else { 25.0 },
+                        if row.image { 22.0 } else { 18.0 },
                         color,
                         weight,
                     );
@@ -1709,7 +1646,7 @@ impl<'a> Painter<'a> {
                 Icon::Trash,
                 del.x + del.w / 2.0,
                 del.y + del.h / 2.0,
-                19.0,
+                13.0,
                 color.scale_alpha(alpha),
                 if row.delete_hover {
                     WEIGHT_BOLD
@@ -1787,7 +1724,7 @@ impl<'a> Painter<'a> {
                     icon,
                     lead.x + lead.w / 2.0,
                     lead.y + lead.h / 2.0,
-                    19.0,
+                    14.0,
                     color.scale_alpha(state_alpha),
                     weight,
                 );
@@ -1819,7 +1756,7 @@ impl<'a> Painter<'a> {
                     Icon::ChevronRight,
                     chevron_x,
                     row.rect.y + row.rect.h / 2.0,
-                    18.0,
+                    13.0,
                     theme.on_surface_variant.scale_alpha(state_alpha),
                     WEIGHT_LIGHT,
                 );
@@ -1942,7 +1879,7 @@ impl<'a> Painter<'a> {
                 Icon::Music,
                 rect.x + rect.w / 2.0,
                 rect.y + rect.h / 2.0,
-                (rect.h * 0.58).round().max(14.0),
+                (rect.h * 0.38).round().max(10.0),
                 theme.on_surface_variant,
                 WEIGHT_REGULAR,
             );
@@ -1972,7 +1909,7 @@ impl<'a> Painter<'a> {
             Icon::Close,
             rect.x + rect.w / 2.0,
             rect.y + rect.h / 2.0,
-            19.0,
+            14.0,
             theme.on_secondary_container.scale_alpha(alpha),
             if hover { WEIGHT_MEDIUM } else { WEIGHT_LIGHT },
         );
